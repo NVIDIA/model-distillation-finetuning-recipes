@@ -297,6 +297,11 @@ Validate both LoRA and full fine-tuning on the target NVIDIA GPUs:
   numerical tolerances.
 - Compare padded batches against individual unpadded examples. Record peak
   memory and throughput for both methods at the same batch sizes.
+  In fp32 (TF32 off) the two should agree to about 1e-4. In bf16, unpadded
+  reads skip the attention mask to match serving exactly, while padded reads
+  use the masked kernel, so expect differences of about one bf16 step of the
+  logit (up to 0.125 on an 8B base checkpoint and 0.31 after fine-tuning) with no change in the
+  predicted option.
 - Finalize checkpoint choices on validation, then evaluate the untouched test
   split with complete prediction coverage.
 

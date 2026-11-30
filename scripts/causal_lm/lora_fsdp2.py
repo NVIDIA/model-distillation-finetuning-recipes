@@ -178,7 +178,10 @@ def main():
         explicit=args.gradient_accumulation_steps,
     )
     global_batch_size = args.per_device_train_batch_size * world_size * grad_accum
-    rank0_print(f"grad_accum={grad_accum}")
+    rank0_print(
+        f"grad_accum={grad_accum} global_batch_size={global_batch_size} "
+        f"(mbs={args.per_device_train_batch_size}, world={world_size})"
+    )
 
     use_wandb = init_wandb(args)
 
@@ -301,8 +304,8 @@ def main():
     rank0_print("Training complete. Saving LoRA adapter...")
     save_lora_adapter(model, tokenizer, args.output_dir)
     finish_wandb(use_wandb)
-    dist_cleanup()
     rank0_print("Done.")
+    dist_cleanup()
 
 
 if __name__ == "__main__":
