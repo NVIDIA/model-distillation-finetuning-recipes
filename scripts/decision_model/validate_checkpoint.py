@@ -18,7 +18,7 @@ from scripts.decision_model.checkpoint_manifest import (
     safetensors_inventory,
     weight_manifest,
 )
-from scripts.decision_model.cli import add_native_decision_argument, check_packed_attention
+from scripts.decision_model.cli import add_native_decision_argument, check_native_decision
 from scripts.decision_model.targets import question_targets
 
 
@@ -122,7 +122,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--atol", type=float, default=0.02)
     parser.add_argument("--rtol", type=float, default=0.01)
     args = parser.parse_args(argv)
-    check_packed_attention(parser, args)
+    check_native_decision(parser, args)
     if args.max_tokens < 1:
         parser.error("--max-tokens must be positive")
     for name in ("atol", "rtol"):
@@ -133,38 +133,49 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def validate_native_row(model, tokenizer, row, args, device):
+    """Compare the training path with model.decide() for one row of a native decision model.
+
+    The training path reads each prepared read through the model's forward (as
+    fine-tuning does), then applies the decision config's logits processors.
+    """
     import torch
+    from transformers.decision.modeling_utils import process_scores
 
-    from scripts.decision_model.native import NativeRows, inputs_to_device, read_logits
+    from scripts.decision_model.native import NativeRows, read_scores
 
-    prepare = NativeRows(model, tokenizer, args.max_tokens, args.packed_read)
+    prepare = NativeRows(model, tokenizer, args.max_tokens)
     example = prepare(row)
     if example is None:
         raise ValueError("first validation prompt exceeds --max-tokens")
-    # Compare recipe grouping and option order with a direct native forward.
-    expected = {}
+    served = {}
     results = {}
     with torch.inference_mode():
         for inputs, questions in prepare.config.prepare_inputs(row["input"], tokenizer):
-            flat = model(**inputs_to_device(inputs, device)).float()
-            groups = flat.split([len(q.options) for q in questions])
-            for q, values in zip(questions, groups, strict=True):
-                expected[q.name] = (list(q.options), values)
+            scores = model.decide(**inputs, decision_questions=questions)
+            for q, values in zip(questions, scores, strict=True):
+                served[q.name] = (list(q.options), q, values.float().cpu())
         for read in example["reads"]:
-            for question, logits in zip(
-                read["questions"], read_logits(read, model, device), strict=True
-            ):
+            keys = [question["key"] for question in read["questions"]]
+            trained = process_scores(
+                prepare.config,
+                read["inputs"]["input_ids"],
+                read["inputs"]["marks"],
+                [served[key][1] for key in keys],
+                [values.cpu() for values in read_scores(read, model, device)],
+            )
+            for question, logits in zip(read["questions"], trained, strict=True):
                 key = question["key"]
-                labels, direct = expected.pop(key)
+                labels, _, serving = served.pop(key)
+                logits = logits.float()
                 if labels != question["labels"] or not torch.isfinite(logits).all():
                     raise ValueError(f"Invalid native readout for question {key!r}")
-                torch.testing.assert_close(logits, direct, atol=args.atol, rtol=args.rtol)
+                torch.testing.assert_close(logits, serving, atol=args.atol, rtol=args.rtol)
                 results[key] = {
                     "gold": labels[question["gold"]],
                     "prediction": labels[logits.argmax().item()],
-                    "max_logit_difference": (logits - direct).abs().max().item(),
+                    "max_logit_difference": (logits - serving).abs().max().item(),
                 }
-    if expected:
+    if served:
         raise ValueError("Native readout omitted questions")
     return results
 
@@ -213,10 +224,20 @@ def main(argv: list[str] | None = None) -> None:
         .eval()
     )
     if args.native_decision:
-        if (
-            getattr(model.decision_config, "decision_attention_layout", None)
-            != receipt["decision_attention_layout"]
+        from scripts.decision_model.native import apply_decision_config, decision_config_record
+
+        # Exports carry their decision config; settings given here must agree with it.
+        apply_decision_config(model.decision_config, args.decision_config)
+        if "decision_config" in receipt:
+            if decision_config_record(model.decision_config) != receipt["decision_config"]:
+                raise ValueError(
+                    "Reloaded decision config differs from the export receipt; the model's "
+                    "from_pretrained may not reload all decision-config fields"
+                )
+        elif getattr(model.decision_config, "decision_attention_layout", None) != receipt.get(
+            "decision_attention_layout"
         ):
+            # Receipts written before decision_config was recorded.
             raise ValueError("Reloaded decision layout differs from the export receipt")
         results = validate_native_row(model, tokenizer, row, args, device)
         print(

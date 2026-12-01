@@ -127,6 +127,19 @@ def test_native_resume_tracks_template_and_interface(training_inputs, tmp_path):
     assert expected != training.resume_signature(args, 1, 2, None)
 
 
+def test_native_packed_read_alias_keeps_the_resume_signature_of_earlier_runs(
+    training_inputs, tmp_path
+):
+    native = [*command(training_inputs, tmp_path / "native"), "--native-decision"]
+    with pytest.warns(FutureWarning):
+        alias = training.parse_args([*native, "--packed-read"])
+    settings = training.resume_signature(alias, 1, 2, None)["settings"]
+    assert settings["packed_read"] is True and "decision_config" not in settings
+    explicit = training.parse_args([*native, "--decision-config", "temperature={}"])
+    settings = training.resume_signature(explicit, 1, 2, None)["settings"]
+    assert settings["decision_config"] == {"temperature": {}} and "packed_read" not in settings
+
+
 def test_resume_signature_allows_new_segment_paths(training_inputs, tmp_path):
     inputs = training_inputs
     args = training.parse_args(command(inputs, tmp_path / "first"))

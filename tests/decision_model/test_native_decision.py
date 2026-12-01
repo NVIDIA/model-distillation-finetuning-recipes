@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from copy import deepcopy
+from dataclasses import dataclass
 from datetime import timedelta
 from types import SimpleNamespace
 
@@ -11,16 +12,34 @@ import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import nn
 
-from scripts.decision_model import finetune_fsdp2 as training
-from scripts.decision_model.evaluate import predict_row
-from scripts.decision_model.native import NativeRows, NativeScorer, read_logits
-from scripts.decision_model.score import score_questions
-from scripts.decision_model.split_packed import row_labels
-from scripts.decision_model.validate_checkpoint import validate_native_row
+pytest.importorskip("transformers.decision")
+
+from transformers.decision.configuration_utils import (  # noqa: E402
+    DecisionConfig as TransformersDecisionConfig,
+)
+from transformers.decision.modeling_utils import DecisionMixin  # noqa: E402
+from transformers.decision.template_utils import Question  # noqa: E402
+
+from scripts.decision_model import finetune_fsdp2 as training  # noqa: E402
+from scripts.decision_model.evaluate import predict_row  # noqa: E402
+from scripts.decision_model.native import (  # noqa: E402
+    NativeRows,
+    NativeScorer,
+    apply_decision_config,
+    decision_config_record,
+    parse_decision_config,
+    read_logits,
+)
+from scripts.decision_model.score import score_questions  # noqa: E402
+from scripts.decision_model.split_packed import row_labels  # noqa: E402
+from scripts.decision_model.validate_checkpoint import validate_native_row  # noqa: E402
 
 
-class DecisionConfig:
-    decision_attention_layout = "state_sees_paired_question"
+@dataclass
+class DecisionConfig(TransformersDecisionConfig):
+    """Prepares one read per question, or one shared read with state_sees_no_questions."""
+
+    decision_attention_layout: str = "state_sees_paired_question"
 
     def prepare_inputs(self, request, tokenizer):
         assert set(request) == {"state", "questions", "assets"}
@@ -32,10 +51,16 @@ class DecisionConfig:
                 options = ["false", "true"]
             else:
                 options = list(raw["criteria"])
-            q = SimpleNamespace(
-                name=key, type=raw["type"], options=options, labels=list("ABC")[: len(options)]
+            questions.append(
+                Question(
+                    name=key,
+                    type=raw["type"],
+                    instructions=raw.get("instructions"),
+                    options=options,
+                    labels=list("ABC")[: len(options)],
+                    descriptions=[],
+                )
             )
-            questions.append(q)
         groups = (
             [questions]
             if self.decision_attention_layout == "state_sees_no_questions"
@@ -43,15 +68,16 @@ class DecisionConfig:
         )
         for group in groups:
             sizes = [len(q.options) for q in group]
-            yield (
-                {"input_ids": torch.tensor([[*range(sum(sizes))]]), "extra": {"sizes": sizes}},
-                group,
-            )
+            ids = torch.tensor([[*range(sum(sizes))]])
+            marks = torch.tensor(sizes).cumsum(0)
+            yield {"input_ids": ids, "marks": marks}, group
 
 
-class DecisionModel(nn.Module):
+class DecisionModel(DecisionMixin, nn.Module):
+    """Standard decision forward: one flat score per option of each marked question."""
+
     def __init__(self):
-        super().__init__()
+        nn.Module.__init__(self)
         self.model = nn.Module()
         self.model.embed_tokens = nn.Embedding(12, 4)
         block = nn.Module()
@@ -61,8 +87,13 @@ class DecisionModel(nn.Module):
         self.lm_head = nn.Linear(4, 1)
         self.decision_config = DecisionConfig()
 
-    def forward(self, input_ids, extra):
-        assert input_ids.numel() == sum(extra["sizes"])
+    @property
+    def device(self):
+        return self.lm_head.weight.device
+
+    def forward(self, input_ids, marks, num_options, question_type_ids):
+        assert marks.ndim == num_options.ndim == question_type_ids.ndim == 2
+        assert input_ids.numel() == int(num_options.sum()) == int(marks[0, -1])
         x = self.model.embed_tokens(input_ids)
         x = self.model.layers[0].q_proj(x)
         return self.lm_head(self.model.norm(x)).flatten()
@@ -100,7 +131,11 @@ def test_native_semantic_options_and_predictions(packed):
     model = DecisionModel()
     row = sample()
     original = deepcopy(row)
-    prepare = NativeRows(model, object(), 7, packed)
+    if packed:
+        apply_decision_config(
+            model.decision_config, {"decision_attention_layout": "state_sees_no_questions"}
+        )
+    prepare = NativeRows(model, object(), 7)
     example = prepare(row)
     assert len(example["reads"]) == (1 if packed else 3)
     assert training.example_length(example) == (7 if packed else 3)
@@ -121,18 +156,15 @@ def test_native_semantic_options_and_predictions(packed):
     shuffled = prepare(row, shuffle_seed=1)
     assert shuffled["questions"][1]["labels"] == ["0", "1"]
     assert row == original
+    model.decision_config.temperature = {"choice": 2.0, "score": 0.5}
     with torch.no_grad():
         prediction = predict_row("sample", example, model, mask_id=None, device="cpu")
-        for read in example["reads"]:
-            expected = model(**read["inputs"])
-            for q, values in zip(
-                read["questions"],
-                expected.split([len(q["labels"]) for q in read["questions"]]),
-                strict=True,
-            ):
-                assert prediction["questions"][q["key"]]["probs"] == dict(
-                    zip(q["labels"], values.softmax(-1).tolist())
-                )
+        # Evaluation matches serving: decide(), with the decision config's temperatures.
+        for inputs, questions in model.decision_config.prepare_inputs(row["input"], None):
+            served = model.decide(**inputs, decision_questions=questions)
+            for q, values in zip(questions, served, strict=True):
+                expected = dict(zip(q.options, values.softmax(-1).tolist()))
+                assert prediction["questions"][q.name]["probs"] == pytest.approx(expected)
     assert score_questions([row], {"sample": prediction})["scored_questions"] == 3
     assert set(row_labels(row)) == {
         ("delivered", "true"),
@@ -143,7 +175,7 @@ def test_native_semantic_options_and_predictions(packed):
         model,
         object(),
         row,
-        SimpleNamespace(packed_read=packed, max_tokens=20, atol=0, rtol=0),
+        SimpleNamespace(max_tokens=20, atol=0, rtol=0),
         "cpu",
     )
     assert all(q["max_logit_difference"] == 0 for q in result.values())
@@ -158,7 +190,7 @@ def test_native_rejects_missing_questions_and_wrong_score_shape():
         model.decision_config.prepare_inputs = lambda *_, result=invalid: result
         with pytest.raises(ValueError, match="question keys"):
             prepare(row)
-    read = {"inputs": reads[0][0], "questions": [{"labels": ["no", "yes"]}]}
+    read = {"inputs": reads[0][0], "questions": [{"labels": ["no", "yes"], "type": "noul"}]}
     for scores in (torch.ones(1, 2), torch.ones(3)):
         with pytest.raises(ValueError, match="flat score"):
             read_logits(read, lambda result=scores, **_: result, "cpu")
@@ -234,3 +266,114 @@ def distributed_backward(rank, rendezvous):
 
 def test_uneven_native_reads_match_single_process_gradients(tmp_path):
     mp.spawn(distributed_backward, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2)
+
+
+def test_decision_config_overrides_set_existing_fields_and_change_the_record():
+    overrides = parse_decision_config(
+        ["decision_attention_layout=state_sees_no_questions", 'temperature={"choice": 2}']
+    )
+    assert overrides == {
+        "decision_attention_layout": "state_sees_no_questions",
+        "temperature": {"choice": 2},
+    }
+    config = DecisionConfig()
+    before = decision_config_record(config)
+    apply_decision_config(config, overrides)
+    assert config.decision_attention_layout == "state_sees_no_questions"
+    assert decision_config_record(config) != before
+    assert decision_config_record(config) == decision_config_record(
+        apply_decision_config(DecisionConfig(), overrides)
+    )
+    with pytest.raises(ValueError, match="no setting 'invented'"):
+        apply_decision_config(DecisionConfig(), {"invented": 1})
+    with pytest.raises(ValueError, match="NAME=VALUE"):
+        parse_decision_config(["decision_attention_layout"])
+
+
+@pytest.mark.parametrize(
+    ("argv", "message"),
+    [
+        (["--decision-config", "a=1"], "requires --native-decision"),
+        (["--native-decision", "--decision-config", "a"], "NAME=VALUE"),
+        (
+            [
+                "--native-decision",
+                "--packed-read",
+                "--decision-config",
+                "decision_attention_layout=x",
+            ],
+            "--packed-read conflicts with --decision-config",
+        ),
+    ],
+)
+def test_decision_config_cli_checks(argv, message, capsys):
+    from scripts.decision_model.evaluate import parse_args
+
+    base = ["--checkpoint", "c", "--input", "i", "--output-dir", "o"]
+    with pytest.raises(SystemExit):
+        parse_args([*base, *argv])
+    assert message in capsys.readouterr().err
+
+
+def test_packed_read_with_native_decision_is_a_deprecated_decision_config_alias():
+    from scripts.decision_model.evaluate import parse_args
+
+    base = ["--checkpoint", "c", "--input", "i", "--output-dir", "o", "--native-decision"]
+    with pytest.warns(FutureWarning, match="--decision-config decision_attention_layout="):
+        args = parse_args([*base, "--packed-read"])
+    assert args.decision_config == {"decision_attention_layout": "state_sees_no_questions"}
+    assert args.packed_read is False
+    with pytest.warns(FutureWarning):
+        agreeing = parse_args(
+            [
+                *base,
+                "--packed-read",
+                "--decision-config",
+                "decision_attention_layout=state_sees_no_questions",
+            ]
+        )
+    assert agreeing.decision_config == args.decision_config
+
+
+def test_decision_config_record_survives_save_and_reload(tmp_path):
+    config = apply_decision_config(
+        TransformersDecisionConfig(chat_template="{{ state }}\r\n{{ question }}"),
+        {"temperature": {"choice": 2.0}},
+    )
+    config.save_pretrained(tmp_path)
+    reloaded = TransformersDecisionConfig.from_pretrained(tmp_path)
+    assert decision_config_record(reloaded) == decision_config_record(config)
+    assert decision_config_record(reloaded) != decision_config_record(TransformersDecisionConfig())
+
+
+def test_decision_config_overrides_reject_non_fields_and_refresh_processors():
+    config = DecisionConfig()
+    with pytest.raises(ValueError, match="no setting 'logits_processors'"):
+        apply_decision_config(config, {"logits_processors": 1})
+    with pytest.raises(ValueError, match="Invalid decision config"):
+        apply_decision_config(DecisionConfig(), {"noul_options": ["yes", "no"]})
+    assert config.logits_processors["choice"][0].temperature == 1.0
+    apply_decision_config(config, {"temperature": {"choice": 3.0}})
+    assert config.logits_processors["choice"][0].temperature == 3.0
+
+
+def test_decision_config_overrides_run_model_specific_post_init():
+    @dataclass
+    class LayoutConfig(TransformersDecisionConfig):
+        layout: str = "paired"
+
+        def __post_init__(self):
+            if self.layout == "legacy_shared":
+                self.layout = "shared"
+            if self.layout not in ("paired", "shared"):
+                raise ValueError("unsupported layout")
+
+        def validate(self):
+            # Normalization must run before validation of the effective config.
+            assert self.layout != "legacy_shared"
+
+    config = LayoutConfig()
+    with pytest.raises(ValueError, match="Invalid decision config: unsupported layout"):
+        apply_decision_config(config, {"layout": "typo"})
+    apply_decision_config(config, {"layout": "legacy_shared"})
+    assert config.layout == "shared"

@@ -1,7 +1,11 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Opt-in smoke test against a user-supplied local Transformers decision checkpoint."""
+"""Opt-in smoke test against a user-supplied local Transformers decision checkpoint.
+
+DECISION_CONFIG optionally sets one decision-config field (NAME=VALUE) for the second
+case, for example a model-specific shared-state attention layout.
+"""
 
 import json
 import os
@@ -14,12 +18,13 @@ import torch
 
 @pytest.mark.gpu
 @pytest.mark.requires_model
-@pytest.mark.parametrize(("method", "packed"), [("full", False), ("lora", True)])
-def test_native_checkpoint_finetune_and_reload(tmp_path, method, packed):
+@pytest.mark.parametrize(("method", "configured"), [("full", False), ("lora", True)])
+def test_native_checkpoint_finetune_and_reload(tmp_path, method, configured):
     checkpoint = os.environ.get("DECISION_CHECKPOINT")
     if not checkpoint or not torch.cuda.is_available():
         pytest.skip("Set DECISION_CHECKPOINT and provide an NVIDIA GPU")
     world = min(2, torch.cuda.device_count())
+    setting = os.environ.get("DECISION_CONFIG") if configured else None
     category = {
         "type": "choice",
         "instructions": "Choose the topic.",
@@ -72,7 +77,7 @@ def test_native_checkpoint_finetune_and_reload(tmp_path, method, packed):
             "--no-save-best",
             "--output",
             str(run),
-            *(["--packed-read"] if packed else []),
+            *(["--decision-config", setting] if setting else []),
         ],
         check=True,
     )
@@ -114,5 +119,10 @@ def test_native_checkpoint_finetune_and_reload(tmp_path, method, packed):
     assert set(result["questions"]) == set(rows[2]["reference"]["targets"])
     metadata = json.loads((predictions / "summary.json").read_text())
     assert metadata["failures"] == 0
-    if packed:
-        assert metadata["decision_attention_layout"] == "state_sees_no_questions"
+    receipt = json.loads((exported / "pure-pytorch-receipt.json").read_text())
+    # The export saved the effective decision config; serving it reloads the same one.
+    assert metadata["decision_config"] == receipt["decision_config"]
+    if setting:
+        name, value = setting.split("=", 1)
+        saved = json.loads((exported / "decision.json").read_text())
+        assert json.dumps(saved[name]) in (value, json.dumps(value))

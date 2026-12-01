@@ -336,3 +336,23 @@ for record in records:
 assert (run / "SUCCESS").is_file()
 PY
 ```
+
+### Native decision smoke test
+
+On one node with two NVIDIA GPUs, use a checkpoint that loads with
+`AutoModelForDecision`, and `TRAIN_JSONL` and `VALIDATION_JSONL` that mix one- and
+multi-question rows, so ranks prepare different numbers of reads. Add any
+`--decision-config NAME=VALUE` settings the checkpoint needs. A two-rank run
+exercises distributed preprocessing, aligned forward/backward counts, export,
+reload, and the comparison with `model.decide()`.
+
+```bash
+torchrun --standalone --nproc-per-node=2 --module scripts.decision_model.finetune_fsdp2 \
+  --method lora --checkpoint "$CHECKPOINT" --native-decision \
+  --train "$TRAIN_JSONL" --eval "$VALIDATION_JSONL" --output "$OUT/native-smoke" \
+  --batch 2 --per-device-batch-size 1 --max-steps 1 --eval-every 1 --no-save-best
+
+CUDA_VISIBLE_DEVICES=0 python -m scripts.decision_model.validate_checkpoint \
+  --checkpoint "$OUT/native-smoke/last" --data "$VALIDATION_JSONL" \
+  --method lora --native-decision
+```

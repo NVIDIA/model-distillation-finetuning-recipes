@@ -20,6 +20,14 @@ project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Opt-in always-packed (state-blind) decision-model reads with `--packed-read` for
   fine-tuning, validation, and evaluation, including multi-question rows scored
   per question and per row.
+- Model-agnostic `--native-decision`: the standard `decide()` forward contract,
+  `--decision-config NAME=VALUE` for decision-config fields (written to the
+  export; the receipt records a SHA-256 of the saved config, which validation
+  checks on reload), evaluation with the decision config's logits processors,
+  and validation against `model.decide()`. Exports recorded before this keep
+  validating against their `decision_attention_layout`.
+  `--native-decision --packed-read` is a deprecated alias for
+  `--decision-config decision_attention_layout=state_sees_no_questions`.
 
 ### Changed
 
