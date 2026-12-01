@@ -318,7 +318,16 @@ CUDA_VISIBLE_DEVICES=0 python -m scripts.decision_model.validate_checkpoint \
 ```
 
 The validator checks exported files, reloads the model, and compares the
-encoder and shared scorer outputs on one validation example.
+encoder and shared scorer outputs on one validation example. It also reads that
+example right-padded in a batch. Padded reads use a masked attention kernel, so
+in bf16 they can differ from the unpadded read by about one rounding step; the
+check allows `--padded-atol` (default 0.5) and catches masking errors, which
+move the logits much further.
+
+Exports copy the base checkpoint's configuration. If it carries serving-mode
+keys that fine-tuning did not train for (for example a shared-context read
+flag), omit them with `--drop-config-key <key>` during fine-tuning so the export
+is served the way it was trained.
 
 ## 5. Evaluate the test split
 

@@ -85,6 +85,20 @@ LORA_TARGETS = (
 )
 
 
+def option_shuffle_seed(
+    row_index: int, seed: int, epoch: int, canonical_fraction: float
+) -> int | None:
+    """Return the option-shuffle seed for a row, or None to keep canonical order.
+
+    The canonical-order coin uses its own seed: drawing it from the shuffle seed
+    correlates the coin with the permutation and biases which orders are kept.
+    """
+    shuffle_seed = row_index * 1_000_003 + seed + epoch
+    if random.Random(f"canonical:{shuffle_seed}").random() < canonical_fraction:
+        return None
+    return shuffle_seed
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     add_native_decision_argument(parser)
@@ -1317,12 +1331,9 @@ def _run(argv: list[str] | None = None) -> None:
             local_valid = [slot < valid_count for slot in local_slots]
             examples = []
             for row_index in local_indices:
-                shuffle_seed = row_index * 1_000_003 + args.seed + epoch
                 example = prepare(
                     rows[row_index],
-                    None
-                    if random.Random(shuffle_seed).random() < args.canonical_fraction
-                    else shuffle_seed,
+                    option_shuffle_seed(row_index, args.seed, epoch, args.canonical_fraction),
                 ) or prepare(rows[row_index])
                 examples.append(example)
 
