@@ -251,6 +251,7 @@ def test_bidirectional_flag_and_reference_defaults():
     )
     assert lora.weight_decay == 0.0
     assert lora.model_revision == ""
+    assert lora.native_forward_batch_size == full.native_forward_batch_size == 0
 
 
 def test_adamw_hyperparameters_are_configurable():
@@ -288,6 +289,9 @@ def test_adamw_hyperparameters_are_configurable():
         ("--lr", "0"),
         ("--batch", "0"),
         ("--per-device-batch-size", "0"),
+        ("--native-forward-batch-size", "-1"),
+        ("--native-forward-batch-size", "1"),
+        ("--native-forward-batch-size", "2"),
         ("--epochs", "0"),
         ("--warmup", "1.1"),
         ("--weight-decay", "-1"),

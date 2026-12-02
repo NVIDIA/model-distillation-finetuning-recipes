@@ -29,6 +29,7 @@ from scripts.decision_model.native import (  # noqa: E402
     decision_config_record,
     parse_decision_config,
     read_logits,
+    read_logits_batch,
 )
 from scripts.decision_model.score import score_questions  # noqa: E402
 from scripts.decision_model.split_packed import row_labels  # noqa: E402
@@ -86,6 +87,7 @@ class DecisionModel(DecisionMixin, nn.Module):
         self.model.norm = nn.LayerNorm(4)
         self.lm_head = nn.Linear(4, 1)
         self.decision_config = DecisionConfig()
+        self.batch_calls = 0
 
     @property
     def device(self):
@@ -97,6 +99,10 @@ class DecisionModel(DecisionMixin, nn.Module):
         x = self.model.embed_tokens(input_ids)
         x = self.model.layers[0].q_proj(x)
         return self.lm_head(self.model.norm(x)).flatten()
+
+    def forward_padded_decision_batch(self, batch):
+        self.batch_calls += 1
+        return torch.cat([self(**inputs) for inputs in batch])
 
 
 def sample():
@@ -194,6 +200,9 @@ def test_native_rejects_missing_questions_and_wrong_score_shape():
     for scores in (torch.ones(1, 2), torch.ones(3)):
         with pytest.raises(ValueError, match="flat score"):
             read_logits(read, lambda result=scores, **_: result, "cpu")
+    for scores in (torch.ones(1, 2), torch.ones(3), [torch.ones(2)]):
+        with pytest.raises(ValueError, match="concatenated score tensor"):
+            read_logits_batch([read], lambda result=scores, **_: result, "cpu")
 
 
 @pytest.mark.parametrize("method", ["full", "lora"])
@@ -229,7 +238,53 @@ def test_native_backprop_updates_only_selected_parameters(method):
     assert any(p.grad.abs().sum() > 0 for p in model.parameters() if p.requires_grad)
 
 
-def distributed_backward(rank, rendezvous):
+@pytest.mark.parametrize("valid", [[True, True], [True, False]])
+@pytest.mark.parametrize("kl_weight", [0, 0.2])
+def test_native_batched_backprop_matches_serial_reference(valid, kl_weight):
+    batched_model = DecisionModel()
+    serial_model = deepcopy(batched_model)
+    batched = NativeScorer(batched_model)
+    serial = NativeScorer(serial_model)
+    batched_sync, serial_sync = [], []
+    batched.set_requires_gradient_sync = batched_sync.append
+    serial.set_requires_gradient_sync = serial_sync.append
+    prepare = NativeRows(batched_model, None, 20)
+    rows = [prepare(sample()), prepare(single_sample())]
+
+    actual = training.native_backward(
+        rows,
+        valid,
+        batched,
+        "cpu",
+        1,
+        sum(valid),
+        kl_weight,
+        True,
+        True,
+        2,
+    )
+    expected = training.native_backward(
+        rows,
+        valid,
+        serial,
+        "cpu",
+        1,
+        sum(valid),
+        kl_weight,
+        True,
+    )
+
+    torch.testing.assert_close(actual, expected)
+    assert batched_model.batch_calls == 2
+    assert batched_sync == [False, True]
+    assert serial_sync == [False, False, False, True]
+    for actual_parameter, expected_parameter in zip(
+        batched_model.parameters(), serial_model.parameters(), strict=True
+    ):
+        torch.testing.assert_close(actual_parameter.grad, expected_parameter.grad)
+
+
+def distributed_backward(rank, rendezvous, batched):
     dist.init_process_group(
         "gloo", rank=rank, world_size=2, init_method=rendezvous, timeout=timedelta(seconds=40)
     )
@@ -239,7 +294,8 @@ def distributed_backward(rank, rendezvous):
         reference = deepcopy(model)
         prepare = NativeRows(model, None, 20)
         rows = [prepare(sample()), prepare(single_sample())]
-        scorer = nn.parallel.DistributedDataParallel(model)
+        wrapped = NativeScorer(model) if batched else model
+        scorer = nn.parallel.DistributedDataParallel(wrapped)
         sync = []
 
         def set_sync(flag):
@@ -247,8 +303,19 @@ def distributed_backward(rank, rendezvous):
             scorer.require_backward_grad_sync = flag
 
         scorer.set_requires_gradient_sync = set_sync
-        training.native_backward([rows[rank]], [True], scorer, "cpu", 2, 2, 0, True)
-        assert sync == [False, False, True]
+        training.native_backward(
+            [rows[rank]],
+            [True],
+            scorer,
+            "cpu",
+            2,
+            2,
+            0,
+            True,
+            batched,
+            2,
+        )
+        assert sync == ([False, True] if batched else [False, False, True])
         for row in rows:
             losses = [
                 training.row_loss(q, values)
@@ -264,8 +331,13 @@ def distributed_backward(rank, rendezvous):
         dist.destroy_process_group()
 
 
-def test_uneven_native_reads_match_single_process_gradients(tmp_path):
-    mp.spawn(distributed_backward, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2)
+@pytest.mark.parametrize("batched", [False, True])
+def test_uneven_native_reads_match_single_process_gradients(tmp_path, batched):
+    mp.spawn(
+        distributed_backward,
+        args=((tmp_path / "rendezvous").as_uri(), batched),
+        nprocs=2,
+    )
 
 
 def test_decision_config_overrides_set_existing_fields_and_change_the_record():

@@ -67,12 +67,24 @@ template), and the receipt records its class and a SHA-256 of those files.
 differs; `evaluate.py` warns. Fields of a model's own decision-config subclass
 reload only if the model's `from_pretrained` loads that subclass (remote-code
 decision models typically do); Transformers' default loader keeps only the base
-`DecisionConfig` fields. Each native forward processes one prepared read. A
-per-device batch can include several rows, and `--max-tokens` applies to each read.
-Every FSDP rank runs the same number of forward and backward passes per microbatch,
-even when rows prepare
-different numbers of reads. `--packed-read` (section 6) is the prompt-module
-packer; with `--native-decision`, choose the layout through `--decision-config`.
+`DecisionConfig` fields.
+
+The standard native path processes one prepared read per forward. A model may
+optionally implement
+`forward_padded_decision_batch(inputs: list[dict]) -> torch.Tensor`, returning
+one concatenated, differentiable score tensor in read/question/option order.
+This is a recipe extension, not part of the experimental Transformers decision
+API. When the hook exists, the default `--native-forward-batch-size 0` batches
+all local reads. Set a positive limit to bound padding and activation memory, or
+set it to `1` to force the standard serial path. Models own padding, masks, and
+all model-specific fields; checkpoints without the hook retain serial behavior
+and emit a rank-zero warning when the default automatic mode falls back.
+
+A per-device batch can include several rows, and `--max-tokens` applies to each
+read. Every FSDP rank runs the same number of forward and backward passes per
+microbatch, even when rows prepare different numbers of reads. `--packed-read`
+(section 6) is the prompt-module packer; with `--native-decision`, choose the
+layout through `--decision-config`.
 `--native-decision --packed-read` still works as a deprecated alias for
 `--decision-config decision_attention_layout=state_sees_no_questions`. Backbones
 expose `model.layers` and `model.norm` (or `encoder.layers` and `encoder.norm`).
