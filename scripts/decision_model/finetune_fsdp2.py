@@ -36,8 +36,15 @@ from scripts.decision_model.checkpoint_manifest import (
     safetensors_inventory,
     weight_manifest,
 )
-from scripts.decision_model.cli import add_native_decision_argument, check_packed_attention
-from scripts.decision_model.native import NativeRows, NativeScorer, load_decision_model, read_logits
+from scripts.decision_model.cli import add_native_decision_argument, check_native_decision
+from scripts.decision_model.native import (
+    NativeRows,
+    NativeScorer,
+    apply_decision_config,
+    decision_config_record,
+    load_decision_model,
+    read_logits,
+)
 from scripts.decision_model.runtime import (
     DecisionRows,
     Scorer,
@@ -239,7 +246,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--drop-config-key must name a non-empty top-level configuration key")
     if args.packed_attention == "flex" and not args.packed_read:
         parser.error("--packed-attention flex requires --packed-read")
-    check_packed_attention(parser, args)
+    check_native_decision(parser, args)
     if args.packed_attention == "flex" and args.attn_implementation != "flex_attention":
         parser.error("--packed-attention flex requires --attn-implementation flex_attention")
     for option in ("expected_lora_modules", "expected_trainable_parameters"):
@@ -652,6 +659,11 @@ def resume_signature(
     settings = {key: getattr(args, key) for key in keys}
     if prompt_module is None:
         settings["native_decision"] = True
+        if getattr(args, "legacy_packed_read", False):
+            # --native-decision --packed-read: keep the signature of runs started with it.
+            settings["packed_read"] = True
+        elif args.decision_config:
+            settings["decision_config"] = args.decision_config
     if getattr(args, "packed_read", False):
         settings["packed_read"] = True
     if getattr(args, "packed_attention", "dense") != "dense":
@@ -915,11 +927,11 @@ def export_checkpoint(
             configuration.pop(key, None)
         (staging / "config.json").write_text(json.dumps(configuration, indent=2) + "\n")
         if prompt_module is None:
+            # save_pretrained wrote the effective decision config (decision.json),
+            # so serving the export reads rows as training did.
             interface = {
                 "native_decision": True,
-                "decision_attention_layout": getattr(
-                    scorer.inner.decision_config, "decision_attention_layout", None
-                ),
+                "decision_config": decision_config_record(scorer.inner.decision_config),
             }
             prompt_receipt = {}
         else:
@@ -1047,7 +1059,8 @@ def _run(argv: list[str] | None = None) -> None:
     if args.native_decision:
         prompt_module = None
         model = load_model()
-        prepare = NativeRows(model, tokenizer, args.max_tokens, args.packed_read)
+        apply_decision_config(model.decision_config, args.decision_config)
+        prepare = NativeRows(model, tokenizer, args.max_tokens)
         scorer = NativeScorer(model)
     else:
         prompt_module = resolve_prompt_module(args.checkpoint, args.prompt_module)
@@ -1223,11 +1236,7 @@ def _run(argv: list[str] | None = None) -> None:
     config = {
         **vars(args),
         **(
-            {
-                "decision_attention_layout": getattr(
-                    model.decision_config, "decision_attention_layout", None
-                )
-            }
+            {"effective_decision_config": decision_config_record(model.decision_config)}
             if args.native_decision
             else {}
         ),

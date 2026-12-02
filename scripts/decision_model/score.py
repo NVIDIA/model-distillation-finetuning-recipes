@@ -45,7 +45,8 @@ RUN_METADATA_FIELDS = (
     "max_tokens",
     "packed_read",
     "native_decision",
-    "decision_attention_layout",
+    "decision_config_overrides",
+    "decision_config",
     "preparation_assets",
     "peak_allocated_gib",
     "evaluator_sha256",
@@ -376,8 +377,11 @@ def run_markdown_lines(run: dict[str, Any]) -> list[str]:
     )
     prompt_line = f"- Prompt module SHA-256: `{run.get('prompt_module_sha256', 'unknown')}`"
     if run.get("native_decision"):
-        read_layout = run.get("decision_attention_layout") or "checkpoint default"
+        read_layout = "checkpoint decision config"
         prompt_line = "- Prompt preparation: Transformers decision interface"
+        overrides = run.get("decision_config_overrides")
+        if overrides:
+            prompt_line += f" (decision config: `{json.dumps(overrides, sort_keys=True)}`)"
     return [
         "",
         "## Run provenance",

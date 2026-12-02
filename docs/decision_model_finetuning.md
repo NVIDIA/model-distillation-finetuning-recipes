@@ -18,24 +18,64 @@ Use NVIDIA GPUs and a reviewed, immutable checkpoint snapshot. Model loading use
 ### Transformers decision interface
 
 Use `--native-decision` in place of `--prompt-module "$PROMPT_MODULE"` in the
-fine-tuning, validation, and evaluation commands below. Install the Transformers
-version required by your checkpoint, with `AutoModelForDecision` support. The
-recipe passes each row’s `input` to the checkpoint and groups its raw scores by
-question in the returned option order. For CPU inputs and a model on the same device, the call is
+fine-tuning, validation, and evaluation commands below, for checkpoints that load
+with `AutoModelForDecision` (Transformers 5.24 or later; tested with 5.24.1). The
+Transformers decision API is experimental and may change between releases.
+
+The recipe passes each row's `input` to the checkpoint's decision config and
+calls the model's forward as `DecisionMixin.decide` does, with gradients:
 
 ```python
 for inputs, questions in model.decision_config.prepare_inputs(row["input"], tokenizer):
-    scores = model(**inputs)
+    marks = inputs.pop("marks")
+    scores = model(
+        marks=marks[None],
+        num_options=torch.tensor([[len(q.options) for q in questions]]),
+        question_type_ids=torch.tensor(
+            [[Question.questions_types.index(q.type) for q in questions]]
+        ),
+        **inputs,
+    )
     per_question = scores.split([len(q.options) for q in questions])
 ```
 
-The checkpoint selects its read layout and builds its attention masks. If it
-exposes `decision_attention_layout`, `--packed-read` selects
-`state_sees_no_questions` and saves that layout with the export. Each native
-forward processes one prepared sequence. A per-device batch can include several
-rows, and `--max-tokens` applies to each sequence. Standard backbones expose
-`model.layers` and `model.norm`. The checkpoint’s `save_pretrained` must
-preserve the decision configuration and template for reload.
+The checkpoint owns its prompt, option labels, readout, and attention, including
+whether several questions about one state share a read. A row's loss is the mean
+over its questions.
+
+Training minimizes cross-entropy over the raw scores, and the validation metrics
+in `validation.jsonl` use them too. `evaluate.py` and `validate_checkpoint.py`
+apply the decision config's logits processors (for example, per-type
+temperature) as `decide()` does when serving, so their probabilities match
+served ones. Fine-tuning does not refit a temperature: the export keeps the
+source checkpoint's, so recalibrate on validation data if calibrated
+probabilities matter.
+
+Set model-specific decision-config fields with `--decision-config NAME=VALUE`
+(repeatable; JSON values). Only existing fields are accepted. Overrides run the
+config's initialization and validation hooks before input preparation. For example,
+a checkpoint whose decision config has a `decision_attention_layout` field can
+train with a shared-state layout:
+
+```bash
+--native-decision --decision-config decision_attention_layout=state_sees_no_questions
+```
+
+The export writes the effective decision config (`decision.json` and its
+template), and the receipt records its class and a SHA-256 of those files.
+`validate_checkpoint.py` reloads the export and fails if the reloaded config
+differs; `evaluate.py` warns. Fields of a model's own decision-config subclass
+reload only if the model's `from_pretrained` loads that subclass (remote-code
+decision models typically do); Transformers' default loader keeps only the base
+`DecisionConfig` fields. Each native forward processes one prepared read. A
+per-device batch can include several rows, and `--max-tokens` applies to each read.
+Every FSDP rank runs the same number of forward and backward passes per microbatch,
+even when rows prepare
+different numbers of reads. `--packed-read` (section 6) is the prompt-module
+packer; with `--native-decision`, choose the layout through `--decision-config`.
+`--native-decision --packed-read` still works as a deprecated alias for
+`--decision-config decision_attention_layout=state_sees_no_questions`. Backbones
+expose `model.layers` and `model.norm` (or `encoder.layers` and `encoder.norm`).
 
 ### Prompt-module interface
 
@@ -102,6 +142,8 @@ for details.
   decision rows.
 - `scripts/decision_model/split_data.py`: stratified train/validation/test splits.
 - `scripts/decision_model/finetune_fsdp2.py`: LoRA and full fine-tuning.
+- `scripts/decision_model/native.py`: rows, scores, and decision-config settings
+  through the Transformers decision interface (`--native-decision`).
 - `scripts/decision_model/runtime.py`: prompt-module loading, input validation,
   batching, packed reads, and bidirectional option-code readout shared by
   fine-tuning/evaluation.
@@ -511,7 +553,9 @@ python -m pytest -m "not gpu and not distributed and not slow and not requires_m
 
 To exercise native full and LoRA fine-tuning, export, reload, and evaluation
 with your own checkpoint, set its local snapshot path. The test uses up to two
-visible NVIDIA GPUs and writes a full export for each method.
+visible NVIDIA GPUs and writes a full export for each method. Optionally set
+`DECISION_CONFIG=NAME=VALUE` to train the LoRA case with one decision-config
+setting; the test checks that the export saved it.
 
 ```bash
 DECISION_CHECKPOINT=/models/decision-model python -m pytest -q tests/decision_model/test_native_checkpoint_gpu.py

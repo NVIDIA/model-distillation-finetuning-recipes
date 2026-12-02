@@ -22,7 +22,7 @@ from scripts.decision_model.checkpoint_manifest import (
     preparation_assets,
     weight_manifest,
 )
-from scripts.decision_model.cli import add_native_decision_argument, check_packed_attention
+from scripts.decision_model.cli import add_native_decision_argument, check_native_decision
 
 
 def read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -116,7 +116,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     add_native_decision_argument(parser)
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    check_packed_attention(parser, args)
+    check_native_decision(parser, args)
     if args.max_tokens < 1:
         parser.error("--max-tokens must be positive")
     try:
@@ -143,21 +143,28 @@ def predict_row(
 ) -> dict[str, Any]:
     """Prediction record of one prepared row.
 
-    One-question rows give {"id", "probs", "pred"}. Packed rows with several
-    questions are read once and give {"id", "questions": {key: {"probs", "pred"}}}.
+    One-question rows give {"id", "probs", "pred"}. Rows with several
+    questions give {"id", "questions": {key: {"probs", "pred"}}}. Native decision
+    models apply their decision config's logits processors (e.g. temperature), as
+    decide() does when serving.
     """
     from scripts.decision_model.runtime import example_option_logits, example_questions
 
     questions = example_questions(example)
     if "reads" in example:
-        from scripts.decision_model.native import read_logits
+        from scripts.decision_model.native import read_probabilities
 
-        logits = [value for read in example["reads"] for value in read_logits(read, scorer, device)]
+        probabilities = [
+            values
+            for read in example["reads"]
+            for values in read_probabilities(read, scorer, scorer.decision_config, device)
+        ]
     else:
         logits = example_option_logits([example], scorer, mask_id=mask_id, device=device)[0]
+        probabilities = [values.softmax(-1) for values in logits]
     answers = [
-        option_prediction(question["labels"], values.softmax(-1).cpu().tolist())
-        for question, values in zip(questions, logits, strict=True)
+        option_prediction(question["labels"], values.cpu().tolist())
+        for question, values in zip(questions, probabilities, strict=True)
     ]
     if len(questions) == 1 and not example.get("multi"):
         return {"id": row_id, **answers[0]}
@@ -173,7 +180,12 @@ def run_worker(args: argparse.Namespace) -> None:
     import torch
     from transformers import AutoTokenizer
 
-    from scripts.decision_model.native import NativeRows, load_decision_model
+    from scripts.decision_model.native import (
+        NativeRows,
+        apply_decision_config,
+        decision_config_record,
+        load_decision_model,
+    )
     from scripts.decision_model.runtime import (
         DecisionRows,
         Scorer,
@@ -198,7 +210,8 @@ def run_worker(args: argparse.Namespace) -> None:
         **pretrained_kwargs,
     ).to(device)
     if args.native_decision:
-        prepare = NativeRows(model, tokenizer, args.max_tokens, args.packed_read)
+        apply_decision_config(model.decision_config, args.decision_config)
+        prepare = NativeRows(model, tokenizer, args.max_tokens)
         scorer = model.eval()
         mask_id = None
     else:
@@ -243,9 +256,7 @@ def run_worker(args: argparse.Namespace) -> None:
         "peak_allocated_gib": torch.cuda.max_memory_allocated(device) / 2**30,
     }
     if args.native_decision:
-        summary["decision_attention_layout"] = getattr(
-            prepare.config, "decision_attention_layout", None
-        )
+        summary["decision_config"] = decision_config_record(prepare.config)
     (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
 
 
@@ -307,6 +318,8 @@ def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
             ]
             if args.native_decision:
                 command.append("--native-decision")
+                for name, value in args.decision_config.items():
+                    command.extend(["--decision-config", f"{name}={json.dumps(value)}"])
             else:
                 command.extend(["--prompt-module", str(prompt_module)])
             if args.model_revision:
@@ -373,8 +386,17 @@ def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
     if args.native_decision:
         if preparation_assets(checkpoint, native=True, exclude=output) != assets:
             raise ValueError("checkpoint preparation assets changed during evaluation")
-        if len({summary["decision_attention_layout"] for summary in summaries}) != 1:
-            raise ValueError("workers used different native decision layouts")
+        if len({json.dumps(summary["decision_config"]) for summary in summaries}) != 1:
+            raise ValueError("workers used different decision configs")
+        receipt_path = checkpoint / "pure-pytorch-receipt.json"
+        if receipt_path.is_file():
+            exported = json.loads(receipt_path.read_text()).get("decision_config")
+            if exported is not None and exported != summaries[0]["decision_config"]:
+                print(
+                    "warning: evaluated with a decision config that differs from the one "
+                    "recorded at export (--decision-config, or an incomplete reload)",
+                    file=sys.stderr,
+                )
     predictions_path = output / "predictions.jsonl"
     write_jsonl(predictions_path, predictions)
     elapsed = time.monotonic() - started
@@ -398,7 +420,8 @@ def run_evaluation(args: argparse.Namespace) -> dict[str, Any]:
         **(
             {
                 "native_decision": True,
-                "decision_attention_layout": summaries[0]["decision_attention_layout"],
+                "decision_config_overrides": args.decision_config or None,
+                "decision_config": summaries[0]["decision_config"],
                 "preparation_assets": assets,
             }
             if args.native_decision

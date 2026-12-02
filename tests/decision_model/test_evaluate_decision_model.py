@@ -125,7 +125,7 @@ def test_workers_preserve_caller_environment_and_record_complete_coverage(
                     'predicted_rows': len(records),
                     'failures': 0,
                     'peak_allocated_gib': 1.0,
-                    **({'decision_attention_layout': 'state_sees_no_questions'} if native else {}),
+                    **({'decision_config': {'class': 'C', 'sha256': 'x'}} if native else {}),
                 }
             )
         )
@@ -139,7 +139,7 @@ def test_workers_preserve_caller_environment_and_record_complete_coverage(
     assert 'scoring_environment' not in metadata
     assert dict(evaluator.os.environ) == caller_environment
     if native:
-        assert metadata['decision_attention_layout'] == 'state_sees_no_questions'
+        assert metadata['decision_config'] == {'class': 'C', 'sha256': 'x'}
         assert 'config.json' in metadata['preparation_assets']
         assert 'packed_read' not in metadata
     else:
