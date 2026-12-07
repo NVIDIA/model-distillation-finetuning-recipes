@@ -251,6 +251,19 @@ def test_bidirectional_flag_and_reference_defaults():
     )
     assert lora.weight_decay == 0.0
     assert lora.model_revision == ""
+    assert lora.native_forward_batch_size == full.native_forward_batch_size == 0
+
+
+@pytest.mark.parametrize("has_hook", [False, True])
+@pytest.mark.parametrize("requested", [0, 1, 2])
+def test_native_forward_cap_requires_explicit_opt_in(requested, has_hook):
+    if requested > 1 and not has_hook:
+        with pytest.raises(ValueError, match="forward_padded_decision_batch hook"):
+            TRAINER.native_forward_cap(requested, has_hook)
+    else:
+        assert TRAINER.native_forward_cap(requested, has_hook) == (
+            requested if requested > 1 else None
+        )
 
 
 def test_adamw_hyperparameters_are_configurable():
@@ -288,6 +301,9 @@ def test_adamw_hyperparameters_are_configurable():
         ("--lr", "0"),
         ("--batch", "0"),
         ("--per-device-batch-size", "0"),
+        ("--native-forward-batch-size", "-1"),
+        ("--native-forward-batch-size", "1"),
+        ("--native-forward-batch-size", "2"),
         ("--epochs", "0"),
         ("--warmup", "1.1"),
         ("--weight-decay", "-1"),

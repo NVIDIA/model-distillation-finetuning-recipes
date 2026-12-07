@@ -159,7 +159,13 @@ class NativeScorer(nn.Module):
         super().__init__()
         self.inner = model
 
-    def forward(self, **inputs):
+    def forward(self, padded_decision_batch=None, **inputs):
+        if padded_decision_batch is not None:
+            if inputs:
+                raise ValueError(
+                    "A native decision batch cannot be combined with single-read inputs"
+                )
+            return self.inner.forward_padded_decision_batch(padded_decision_batch)
         return self.inner(**inputs)
 
 
@@ -193,9 +199,30 @@ def read_scores(read, scorer, device):
     return scores.split(sizes)
 
 
+def read_scores_batch(reads, scorer, device):
+    """Raw option scores from a model-owned batch of otherwise model-specific reads."""
+    totals = [sum(len(q["labels"]) for q in read["questions"]) for read in reads]
+    scores = scorer(padded_decision_batch=[forward_inputs(read, device) for read in reads])
+    if not isinstance(scores, torch.Tensor) or scores.shape != (sum(totals),):
+        raise ValueError("Native decision batch must return one concatenated score tensor")
+    result = []
+    for read, values in zip(reads, scores.split(totals), strict=True):
+        sizes = [len(q["labels"]) for q in read["questions"]]
+        result.append(values.split(sizes))
+    return result
+
+
 def read_logits(read, scorer, device):
     """Training logits: raw scores in float32, before the decision config's processors."""
     return [values.float() for values in read_scores(read, scorer, device)]
+
+
+def read_logits_batch(reads, scorer, device):
+    """Training logits for a model-owned batch, before decision-config processors."""
+    return [
+        [values.float() for values in read_scores]
+        for read_scores in read_scores_batch(reads, scorer, device)
+    ]
 
 
 def read_probabilities(read, scorer, config, device):

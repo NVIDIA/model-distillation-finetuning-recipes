@@ -189,6 +189,29 @@ def test_resume_rejects_changed_inputs(tmp_path):
         training.read_resume_state(tmp_path, changed)
 
 
+@pytest.mark.parametrize("requested", [0, 1, 2])
+def test_native_resume_rejects_only_legacy_uncapped_hook_runs(training_inputs, tmp_path, requested):
+    args = training.parse_args(
+        [
+            *command(training_inputs, tmp_path / "run"),
+            "--native-decision",
+            "--native-forward-batch-size",
+            str(requested),
+        ]
+    )
+    legacy = training.resume_signature(args, 1, 2, None)
+    current = training.resume_signature(args, 1, 2, None, native_batch_hook=True)
+    write_training_state(tmp_path, legacy)
+    assert training.read_resume_state(tmp_path, legacy)["step"] == 1
+    if requested == 0:
+        with pytest.raises(ValueError, match="resume on the original recipe revision"):
+            training.read_resume_state(tmp_path, current)
+    else:
+        assert training.read_resume_state(tmp_path, current)["step"] == 1
+    state = write_training_state(tmp_path, current)
+    assert training.read_resume_state(tmp_path, current) == state
+
+
 def test_resume_checks_preserved_best_weights(tmp_path):
     expected = {"expected": "signature"}
     state = write_training_state(

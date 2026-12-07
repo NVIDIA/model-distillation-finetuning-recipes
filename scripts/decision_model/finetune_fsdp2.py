@@ -23,6 +23,7 @@ import shutil
 import tempfile
 import time
 from datetime import timedelta
+from itertools import islice
 from pathlib import Path
 
 import torch
@@ -44,6 +45,7 @@ from scripts.decision_model.native import (
     decision_config_record,
     load_decision_model,
     read_logits,
+    read_logits_batch,
 )
 from scripts.decision_model.runtime import (
     DecisionRows,
@@ -149,6 +151,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=1,
         help="Examples processed together on each GPU before gradient accumulation",
     )
+    parser.add_argument(
+        "--native-forward-batch-size",
+        type=int,
+        default=0,
+        help=(
+            "Maximum prepared reads per native forward in training and validation. "
+            "0 (default) and 1 use serial forwards; values greater than 1 require a model hook"
+        ),
+    )
     parser.add_argument("--epochs", type=float, default=1.0)
     parser.add_argument("--max-steps", type=int, default=0)
     parser.add_argument("--warmup", type=float, default=0.05)
@@ -202,6 +213,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         parser.error("--batch must be positive")
     if args.per_device_batch_size < 1:
         parser.error("--per-device-batch-size must be positive")
+    if args.native_forward_batch_size < 0:
+        parser.error("--native-forward-batch-size cannot be negative")
+    if args.native_forward_batch_size and not args.native_decision:
+        parser.error("--native-forward-batch-size requires --native-decision")
     if not math.isfinite(args.epochs) or args.epochs <= 0:
         parser.error("--epochs must be finite and positive")
     if not math.isfinite(args.warmup) or not 0.0 <= args.warmup <= 1.0:
@@ -557,14 +572,77 @@ def aligned_reads(examples, device, world):
         yield row, read, index < len(reads), index == count - 1
 
 
+def native_forward_cap(requested: int, has_hook: bool) -> int | None:
+    if requested <= 1:
+        return None
+    if not has_hook:
+        raise ValueError(
+            "--native-forward-batch-size greater than 1 requires the model's "
+            "forward_padded_decision_batch hook"
+        )
+    return requested
+
+
+def native_read_chunks(examples, device, world, cap):
+    aligned = aligned_reads(examples, device, world)
+    while chunk := list(islice(aligned, cap)):
+        yield chunk
+
+
+def native_validation_logits(example, scorer, device, world, cap):
+    output = []
+    if cap is not None:
+        for chunk in native_read_chunks([example], device, world, cap):
+            batches = read_logits_batch([read for _, read, _, _ in chunk], scorer, device)
+            for (_, _, real, _), values in zip(chunk, batches, strict=True):
+                if real:
+                    output.extend(values)
+    else:
+        for _, read, real, _ in aligned_reads([example], device, world):
+            values = read_logits(read, scorer, device)
+            if real:
+                output.extend(values)
+    return output
+
+
 def set_gradient_sync(scorer, synchronize):
     scorer.set_requires_gradient_sync(synchronize)
     if hasattr(scorer, "set_is_last_backward"):
         scorer.set_is_last_backward(synchronize)
 
 
-def native_backward(examples, valid, scorer, device, world, valid_count, kl_weight, synchronize):
+def native_backward(
+    examples,
+    valid,
+    scorer,
+    device,
+    world,
+    valid_count,
+    kl_weight,
+    synchronize,
+    batch_cap=None,
+):
     losses = torch.zeros(len(examples), device=device)
+    if batch_cap is not None:
+        for chunk in native_read_chunks(examples, device, world, batch_cap):
+            set_gradient_sync(scorer, synchronize and chunk[-1][3])
+            logits = read_logits_batch([read for _, read, _, _ in chunk], scorer, device)
+            contributions = []
+            for (index, read, real, _), values in zip(chunk, logits, strict=True):
+                contribution = torch.stack(
+                    [
+                        row_loss(q, scores, kl_weight)
+                        for q, scores in zip(read["questions"], values, strict=True)
+                    ]
+                ).sum() / len(examples[index]["questions"])
+                if real and valid[index]:
+                    losses[index] += contribution.detach()
+                else:
+                    contribution = contribution * 0
+                contributions.append(contribution)
+            (torch.stack(contributions).sum() * (world / valid_count)).backward()
+        return losses
+
     for index, read, real, last in aligned_reads(examples, device, world):
         set_gradient_sync(scorer, synchronize and last)
         logits = read_logits(read, scorer, device)
@@ -613,7 +691,12 @@ def merge_lora_state_dict(
 
 
 def resume_signature(
-    args: argparse.Namespace, world: int, total_steps: int, prompt_module: Path | None
+    args: argparse.Namespace,
+    world: int,
+    total_steps: int,
+    prompt_module: Path | None,
+    *,
+    native_batch_hook: bool = False,
 ) -> dict:
     """Fingerprint inputs and settings that determine optimizer/data continuity."""
     keys = (
@@ -621,6 +704,7 @@ def resume_signature(
         "lr",
         "batch",
         "per_device_batch_size",
+        "native_forward_batch_size",
         "seed",
         "warmup",
         "weight_decay",
@@ -659,6 +743,9 @@ def resume_signature(
     settings = {key: getattr(args, key) for key in keys}
     if prompt_module is None:
         settings["native_decision"] = True
+        if native_batch_hook and args.native_forward_batch_size == 0:
+            # Older hook-capable runs interpreted zero as uncapped batching.
+            settings["native_forward_mode"] = "serial"
         if getattr(args, "legacy_packed_read", False):
             # --native-decision --packed-read: keep the signature of runs started with it.
             settings["packed_read"] = True
@@ -685,7 +772,16 @@ def read_resume_state(checkpoint: str | Path, expected: dict) -> dict:
     if not path.is_file():
         raise ValueError(f"Resume checkpoint lacks configuration metadata: {path}")
     state = json.loads(path.read_text())
-    if not isinstance(state, dict) or state.get("signature") != expected:
+    recorded = state.get("signature") if isinstance(state, dict) else None
+    if recorded != expected:
+        settings = expected.get("settings", {})
+        if settings.get("native_forward_mode") == "serial":
+            legacy_settings = {k: v for k, v in settings.items() if k != "native_forward_mode"}
+            if recorded == {**expected, "settings": legacy_settings}:
+                raise ValueError(
+                    "Legacy --native-forward-batch-size 0 used uncapped batching with this "
+                    "model; resume on the original recipe revision"
+                )
         raise ValueError("Resume inputs/settings differ from the original training run")
     step = state.get("step")
     if isinstance(step, bool) or not isinstance(step, int) or step < 0:
@@ -1103,6 +1199,16 @@ def _run(argv: list[str] | None = None) -> None:
         mask_id = int(model.mask_token_id)
         configure_attention_implementation(model, args.attn_implementation)
         enable_bidirectional(model)
+    native_batch_hook = args.native_decision and callable(
+        getattr(model, "forward_padded_decision_batch", None)
+    )
+    native_batch_cap = native_forward_cap(args.native_forward_batch_size, native_batch_hook)
+    if args.native_decision and rank == 0:
+        if native_batch_cap is None:
+            hook = "available" if native_batch_hook else "unavailable"
+            print(f"native decision forwards: serial (batch hook {hook})", flush=True)
+        else:
+            print(f"native decision forwards: model hook (read cap {native_batch_cap})", flush=True)
     expected_shapes = {name: tuple(value.shape) for name, value in model.state_dict().items()}
     if not args.no_grad_checkpointing:
         model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
@@ -1161,12 +1267,7 @@ def _run(argv: list[str] | None = None) -> None:
 
     def option_logits(example: dict) -> list[torch.Tensor]:
         if args.native_decision:
-            output = []
-            for _, read, real, _ in aligned_reads([example], device, world):
-                logits = read_logits(read, scorer, device)
-                if real:
-                    output.extend(logits)
-            return output
+            return native_validation_logits(example, scorer, device, world, native_batch_cap)
         return question_logits([example])[0]
 
     def validate(step: int) -> dict | None:
@@ -1211,7 +1312,11 @@ def _run(argv: list[str] | None = None) -> None:
     if stop_step > total_steps:
         raise SystemExit(f"--stop-step {stop_step} exceeds total steps {total_steps}")
     signature_payload = [
-        resume_signature(args, world, total_steps, prompt_module) if rank == 0 else None
+        resume_signature(
+            args, world, total_steps, prompt_module, native_batch_hook=native_batch_hook
+        )
+        if rank == 0
+        else None
     ]
     dist.broadcast_object_list(signature_payload, src=0)
     signature = signature_payload[0]
@@ -1255,6 +1360,7 @@ def _run(argv: list[str] | None = None) -> None:
         "trainable_parameters": trainable_parameter_count,
         "implementation": "fsdp2",
         "fsdp2_implementation": scorer._fsdp2_implementation,
+        "native_decision_batch": native_batch_cap is not None,
         "code_commit": os.environ.get("CODE_COMMIT", "unknown"),
         "container_image": os.environ.get("CONTAINER_IMAGE", "unknown"),
         "resume_signature": signature,
@@ -1358,6 +1464,7 @@ def _run(argv: list[str] | None = None) -> None:
                         valid_count,
                         args.kl_weight,
                         synchronize,
+                        native_batch_cap,
                     )
                 )
                 valid_flags.extend(local_valid)
