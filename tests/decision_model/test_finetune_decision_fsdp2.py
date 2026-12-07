@@ -254,6 +254,18 @@ def test_bidirectional_flag_and_reference_defaults():
     assert lora.native_forward_batch_size == full.native_forward_batch_size == 0
 
 
+@pytest.mark.parametrize("has_hook", [False, True])
+@pytest.mark.parametrize("requested", [0, 1, 2])
+def test_native_forward_cap_requires_explicit_opt_in(requested, has_hook):
+    if requested > 1 and not has_hook:
+        with pytest.raises(ValueError, match="forward_padded_decision_batch hook"):
+            TRAINER.native_forward_cap(requested, has_hook)
+    else:
+        assert TRAINER.native_forward_cap(requested, has_hook) == (
+            requested if requested > 1 else None
+        )
+
+
 def test_adamw_hyperparameters_are_configurable():
     args = TRAINER.parse_args(
         [
@@ -377,3 +389,31 @@ def test_optional_kl_loss_combines_cross_entropy_and_target_divergence():
     soft = torch.tensor(example["soft"])
     expected = -log_probs[0] + 0.2 * (soft * (soft.log() - log_probs)).sum()
     assert torch.allclose(TRAINER.row_loss(example, logits, kl_weight=0.2), expected)
+
+
+def test_collate_examples_leaves_unpadded_batches_unmasked():
+    # Unpadded reads must match the unmasked serving read exactly.
+    _input_ids, attention_mask, _readout_positions = TRAINER.collate_examples(
+        [{"ids": [1, 2], "cand": [3]}, {"ids": [4, 5], "cand": [6]}],
+        mask_id=9,
+        device=torch.device("cpu"),
+    )
+
+    assert attention_mask is None
+
+
+def test_option_shuffle_keeps_permutations_uniform():
+    size, rows = 3, 20_000
+    last_kept = shuffled = canonical = 0
+    for row_index in range(rows):
+        seed = TRAINER.option_shuffle_seed(row_index, 7, 0, 0.5)
+        if seed is None:
+            canonical += 1
+            continue
+        order = list(range(size))
+        random.Random(seed).shuffle(order)
+        shuffled += 1
+        last_kept += order[-1] == size - 1
+
+    assert abs(canonical / rows - 0.5) < 0.02
+    assert abs(last_kept / shuffled - 1 / size) < 0.02

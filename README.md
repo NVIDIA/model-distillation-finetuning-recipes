@@ -103,6 +103,8 @@ torchrun --standalone --nproc_per_node 4 --module scripts.causal_lm.lora_fsdp2 \
 
 The default LoRA targets match Qwen-style attention and MLP projections.
 Override `--lora_target_modules` for architectures with different module names.
+For NemotronH, use `--lora_target_modules q_proj k_proj v_proj o_proj in_proj up_proj down_proj`;
+PEFT rejects the Mamba `out_proj` as a LoRA target.
 The attention backend is configurable with `--attn_implementation`.
 
 LoRA uses shifted cross-entropy over assistant tokens only. With

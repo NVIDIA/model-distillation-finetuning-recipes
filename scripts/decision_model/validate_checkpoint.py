@@ -121,11 +121,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-tokens", type=int, default=8192)
     parser.add_argument("--atol", type=float, default=0.02)
     parser.add_argument("--rtol", type=float, default=0.01)
+    parser.add_argument(
+        "--padded-atol",
+        type=float,
+        default=0.5,
+        help="Absolute tolerance for the padded-versus-unpadded read (bf16 rounding)",
+    )
     args = parser.parse_args(argv)
     check_native_decision(parser, args)
     if args.max_tokens < 1:
         parser.error("--max-tokens must be positive")
-    for name in ("atol", "rtol"):
+    for name in ("atol", "rtol", "padded_atol"):
         value = getattr(args, name)
         if not math.isfinite(value) or value < 0:
             parser.error(f"--{name} must be finite and non-negative")
@@ -284,6 +290,23 @@ def main(argv: list[str] | None = None) -> None:
             rtol=args.rtol,
             msg="standard encoder and shared decision scorer logits differ",
         )
+        # Read the same example right-padded inside a batch with a longer row.
+        # Padded reads use a masked attention kernel, so in bf16 they can differ
+        # from the unpadded read by about one rounding step; a masking error
+        # moves the logits much further.
+        longer = dict(
+            example, ids=example["ids"] + example["ids"][: max(1, len(example["ids"]) // 2)]
+        )
+        padded_logits = batched_option_logits(
+            [example, longer], Scorer(model).eval(), mask_id=int(model.mask_token_id), device=device
+        )[0]
+        torch.testing.assert_close(
+            padded_logits,
+            shared_logits,
+            atol=args.padded_atol,
+            rtol=args.rtol,
+            msg="padded and unpadded decision scorer logits differ",
+        )
         probabilities = shared_logits.softmax(-1).cpu().tolist()
         packed = None
         if packed_prepare is not None:
@@ -324,8 +347,10 @@ def main(argv: list[str] | None = None) -> None:
         "prediction": labels[max(range(len(labels)), key=probabilities.__getitem__)],
         "probability_sum": sum(probabilities),
         "max_logit_difference": float((shared_logits - serving_logits).abs().max()),
+        "max_padded_logit_difference": float((padded_logits - shared_logits).abs().max()),
         "atol": args.atol,
         "rtol": args.rtol,
+        "padded_atol": args.padded_atol,
     }
     if packed is not None:
         result["packed_read"] = packed

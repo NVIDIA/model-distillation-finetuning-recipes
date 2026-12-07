@@ -74,11 +74,16 @@ optionally implement
 `forward_padded_decision_batch(inputs: list[dict]) -> torch.Tensor`, returning
 one concatenated, differentiable score tensor in read/question/option order.
 This is a recipe extension, not part of the experimental Transformers decision
-API. When the hook exists, the default `--native-forward-batch-size 0` batches
-all local reads. Set a positive limit to bound padding and activation memory, or
-set it to `1` to force the standard serial path. Models own padding, masks, and
-all model-specific fields; checkpoints without the hook retain serial behavior
-and emit a rank-zero warning when the default automatic mode falls back.
+API. Omitting `--native-forward-batch-size` or setting it to `0` or `1` uses serial
+forwards, whether or not the hook exists. A value greater than `1` requires the
+hook and caps the number of prepared reads per call during training and
+trainer-internal validation. This cap isn't a VRAM guarantee and does not affect
+standalone evaluation. Models own padding, masks, and backend support. The
+rank-zero log reports serial or hook dispatch and the requested cap; hook
+dispatch alone does not prove the model used padded execution.
+
+Earlier batching builds used `0` for uncapped batching on hook-capable models.
+Resume those runs on their original recipe revision.
 
 A per-device batch can include several rows, and `--max-tokens` applies to each
 read. Every FSDP rank runs the same number of forward and backward passes per
@@ -372,7 +377,16 @@ CUDA_VISIBLE_DEVICES=0 python -m scripts.decision_model.validate_checkpoint \
 ```
 
 The validator checks exported files, reloads the model, and compares the
-encoder and shared scorer outputs on one validation example.
+encoder and shared scorer outputs on one validation example. It also reads that
+example right-padded in a batch. Padded reads use a masked attention kernel, so
+in bf16 they can differ from the unpadded read by about one rounding step; the
+check allows `--padded-atol` (default 0.5) and catches masking errors, which
+move the logits much further.
+
+Exports copy the base checkpoint's configuration. If it carries serving-mode
+keys that fine-tuning did not train for (for example a shared-context read
+flag), omit them with `--drop-config-key <key>` during fine-tuning so the export
+is served the way it was trained.
 
 ## 5. Evaluate the test split
 

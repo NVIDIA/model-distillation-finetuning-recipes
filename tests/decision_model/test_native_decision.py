@@ -260,8 +260,7 @@ def test_native_batched_backprop_matches_serial_reference(valid, kl_weight):
         sum(valid),
         kl_weight,
         True,
-        True,
-        2,
+        batch_cap=2,
     )
     expected = training.native_backward(
         rows,
@@ -312,10 +311,29 @@ def distributed_backward(rank, rendezvous, batched):
             2,
             0,
             True,
-            batched,
-            2,
+            batch_cap=2 if batched else None,
         )
         assert sync == ([False, True] if batched else [False, False, True])
+        if batched:
+            batch_sizes = []
+            hook = model.forward_padded_decision_batch
+
+            def record_batch(reads):
+                batch_sizes.append(len(reads))
+                return hook(reads)
+
+            model.forward_padded_decision_batch = record_batch
+            with torch.no_grad():
+                actual = training.native_validation_logits(rows[rank], scorer, "cpu", 2, 2)
+                expected = [
+                    value
+                    for read in rows[rank]["reads"]
+                    for value in read_logits(read, model, "cpu")
+                ]
+            assert batch_sizes == [2, 1]
+            assert len(actual) == len(expected) == len(rows[rank]["questions"])
+            for actual_logits, expected_logits in zip(actual, expected, strict=True):
+                torch.testing.assert_close(actual_logits, expected_logits)
         for row in rows:
             losses = [
                 training.row_loss(q, values)
