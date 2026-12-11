@@ -1,4 +1,4 @@
-# Decision model fine-tuning with PyTorch FSDP2
+# Decision model fine-tuning with PyTorch
 
 This recipe fine-tunes a user-supplied decision model with an explicit PyTorch loop,
 using financial-news event classification as an example. Both LoRA and full
@@ -69,28 +69,13 @@ reload only if the model's `from_pretrained` loads that subclass (remote-code
 decision models typically do); Transformers' default loader keeps only the base
 `DecisionConfig` fields. Each native forward processes one prepared read. A
 per-device batch can include several rows, and `--max-tokens` applies to each read.
-Every FSDP rank runs the same number of forward and backward passes per
+Every rank runs the same number of forward and backward passes per
 microbatch, even when rows prepare different numbers of reads. `--packed-read`
 (section 6) is the prompt-module packer; with `--native-decision`, choose the
 layout through `--decision-config`.
 `--native-decision --packed-read` still works as a deprecated alias for
 `--decision-config decision_attention_layout=state_sees_no_questions`. Backbones
 expose `model.layers` and `model.norm` (or `encoder.layers` and `encoder.norm`).
-
-By default, native full fine-tuning without CPU offload keeps gathered weights
-between reads in an optimizer step, disables gradient checkpointing, and runs
-up to four separate forwards per backward pass. This saves FSDP communication
-and backward overhead but uses more GPU memory. LoRA, CPU offload, and
-prompt-module defaults are unchanged. PyTorch versions without runtime FSDP2
-reshard controls warn and use the lower-memory path.
-
-If GPU memory is tight, set `--native-reads-per-backward 1` to retain weights
-without grouping, or `--no-fsdp-retain-between-reads` to restore the previous
-defaults (including gradient checkpointing unless explicitly disabled). Check
-peak memory with representative long inputs. These settings do not change the
-optimizer batch size, checkpoint code, or validation readout. Keep the same
-settings when resuming; for runs started before this default changed, add
-`--no-fsdp-retain-between-reads` to the original full-tuning command.
 
 ### Prompt-module interface
 
@@ -281,27 +266,88 @@ torchrun --standalone --nproc-per-node=4 --module scripts.decision_model.finetun
   --no-save-best
 ```
 
-Other optimizer, schedule, loss, and module-target settings use the
-[script's defaults](../scripts/decision_model/finetune_fsdp2.py). To list all options:
-
-```bash
-python -m scripts.decision_model.finetune_fsdp2 --help
-```
-
 LoRA fine-tunes projection adapters. Full fine-tuning updates the backbone layers
 and final norm while keeping embeddings and the output head frozen.
 
 `--batch` is the global batch and must be divisible by the per-device batch
 multiplied by the GPU count. The script uses gradient accumulation when
-needed. Keep batch sizes equal across methods when comparing throughput.
+needed. For a matched method comparison, use the same batch, data, and GPUs.
 
 The commands export `last/` for evaluation in step 5. To select a checkpoint
 during fine-tuning, add `--eval "$VALIDATION_JSONL" --eval-every <steps>` and omit
 `--no-save-best`.
 
+### Native BF16 example on four GB200s
+
+Use your BF16 decision checkpoint with its default decision config. For a Hub
+checkpoint, set `MODEL_REVISION` to the reviewed commit SHA.
+
+The learning rates are starting points for validation on your data,
+not defaults for other checkpoints. The matched batch is 768 (192 rows per GPU),
+with one epoch, 5% warmup, and up to 8,192 tokens per prepared read.
+
+```bash
+BF16_ARGS=(
+  --native-decision
+  --checkpoint "$CHECKPOINT"
+  --train "$TRAIN_JSONL"
+  --attn-implementation sdpa --max-tokens 8192
+  --batch 768 --per-device-batch-size 192
+  --epochs 1 --warmup 0.05 --seed 101 --no-save-best
+)
+if [[ ! -d "$CHECKPOINT" ]]; then
+  BF16_ARGS+=(--model-revision "${MODEL_REVISION:?Set MODEL_REVISION to the Hub commit SHA}")
+fi
+
+torchrun --standalone --nproc-per-node=4 --module scripts.decision_model.finetune_fsdp2 \
+  "${BF16_ARGS[@]}" --method full --fsdp-read-schedule grouped --lr 4e-6 \
+  --output "$RUN_ROOT/full-bf16"
+
+torchrun --standalone --nproc-per-node=4 --module scripts.decision_model.finetune_fsdp2 \
+  "${BF16_ARGS[@]}" --method lora --lora-backend ddp --lr 3e-4 \
+  --rank 32 --alpha 64 --dropout 0 --output "$RUN_ROOT/lora-bf16"
+```
+
+Validate the exports with `--native-decision` and score the same validation
+split before selecting a run. Do not choose settings on the held-out test split.
+
+### Advanced training controls
+
+- **Full fine-tuning memory:** `--fsdp-read-schedule grouped` keeps gathered
+  weights across native reads, runs up to four separate forwards per backward,
+  and disables activation checkpointing. It requires FSDP2 runtime reshard
+  controls and cannot be combined with CPU offload. This does not change the
+  optimizer batch or the model's readout. Measure memory on representative long
+  inputs after the optimizer initializes. Use the generic `legacy` default
+  (or `--fsdp-read-schedule legacy`) for lower memory and older checkpoints
+  saved with that schedule. Resume with the same schedule as the original run.
+- **LoRA memory and resume:** FSDP2 is the generic LoRA default. Native LoRA
+  can use `--lora-backend ddp` if the frozen replica, adapters, optimizer state,
+  and activations fit on every GPU and all targeted projections participate in
+  each read. DDP uses FP32 adapter weights, synchronizes adapter gradients on
+  the last backward of each optimizer step, and disables activation
+  checkpointing. Use FSDP2 when you need sharding, `--cpu-offload`, or
+  distributed save/resume. Both backends export merged Hugging Face weights.
+- **DDP rank balance:** Native DDP LoRA balances complete microbatches by
+  canonical read length when LoRA dropout is zero and `--length-ordered` is
+  off. It keeps batch membership and option-shuffle seeds unchanged, but a
+  different accumulation order can change floating-point results. Use
+  `--no-lora-balance-by-length` to restore contiguous assignment.
+- **Other controls:** The CLI help lists optimizer and loss settings, LoRA
+  targets, attention and packing overrides, export choices, and diagnostics.
+  `--train-limit`, `--eval-limit`, and `--length-ordered` are for probes, not
+  production validation. `--expected-lora-modules` and
+  `--expected-trainable-parameters` are optional architecture checks for a
+  pinned model. `--no-grad-checkpointing` is also available when using the
+  legacy FSDP2 schedule.
+
+```bash
+python -m scripts.decision_model.finetune_fsdp2 --help
+```
+
 ## 3. Resume fine-tuning
 
-To split a run across jobs, save a distributed checkpoint and resume it in a
+With FSDP2, split a run across jobs by saving a distributed checkpoint and resuming in a
 new output directory. Keep the same model, data, GPU count, fine-tuning settings,
 and full epoch count (or `--max-steps` budget). Carry over any overrides from
 section 2.

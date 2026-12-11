@@ -11,6 +11,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
 from torch import nn
+from torch.distributed.algorithms.ddp_comm_hooks import default_hooks
 
 pytest.importorskip("transformers.decision")
 
@@ -236,35 +237,66 @@ def distributed_backward(rank, rendezvous, reads_per_backward):
     try:
         torch.manual_seed(42)
         model = DecisionModel()
+        replicated = reads_per_backward is None
+        adapters = ()
+        if replicated:
+            training.apply_lora(model, rank=2, alpha=4, dropout=0, targets={"q_proj"})
+            adapter = model.model.layers[0].q_proj
+            with torch.no_grad():
+                adapter.lora_B.fill_(0.25)
+            adapters = (adapter,)
         reference = deepcopy(model)
         prepare = NativeRows(model, None, 20)
         rows = [prepare(sample()), prepare(single_sample())]
-        scorer = nn.parallel.DistributedDataParallel(model)
+        ddp = nn.parallel.DistributedDataParallel(model)
         sync = []
         reshard = []
+        buckets = []
 
-        def set_sync(flag):
-            sync.append(flag)
-            scorer.require_backward_grad_sync = flag
+        def count_bucket(state, bucket):
+            state.append(bucket.buffer().dtype)
+            return default_hooks.allreduce_hook(ddp.process_group, bucket)
 
-        scorer.set_requires_gradient_sync = set_sync
-        scorer.set_reshard_after_backward = reshard.append
-        expected_sync = [False, False, True] if reads_per_backward == 1 else [False, True]
-        for final_microbatch in (False, True):
-            training.native_backward(
-                [rows[rank]],
-                [True],
-                scorer,
-                "cpu",
-                2,
-                4,
-                0,
-                final_microbatch,
-                reads_per_backward=reads_per_backward,
-                retain_between_reads=True,
+        ddp.register_comm_hook(buckets, count_bucket)
+        if replicated:
+            ddp.register_forward_pre_hook(
+                lambda wrapped, _: sync.append(wrapped.require_backward_grad_sync)
             )
-        assert reshard == sync == [False] * len(expected_sync) + expected_sync
-        for row in rows:
+            scorer = ddp
+        else:
+            # Exercise the FSDP schedule on CPU with DDP providing the reduction.
+            class FSDPSchedule:
+                def set_requires_gradient_sync(self, flag):
+                    sync.append(flag)
+                    ddp.require_backward_grad_sync = flag
+
+                def set_reshard_after_backward(self, flag):
+                    reshard.append(flag)
+
+                def __call__(self, **inputs):
+                    return ddp(**inputs)
+
+            scorer = FSDPSchedule()
+
+        schedule = {
+            "reads_per_backward": reads_per_backward or 1,
+            "retain_between_reads": not replicated,
+        }
+        with training.lora_compute_weights(adapters):
+            training.native_backward(
+                [rows[rank]], [True], scorer, "cpu", 2, 3, 0, False, **schedule
+            )
+            assert not buckets
+            training.native_backward(
+                [rows[1]], [rank == 0], scorer, "cpu", 2, 3, 0, True, **schedule
+            )
+        expected_sync = (
+            [False, False, True] if reads_per_backward == 2 else [False, False, False, True]
+        )
+        assert sync == expected_sync
+        assert reshard == ([] if replicated else sync)
+        assert buckets == [torch.float32]
+        for row in [*rows, rows[1]]:
             losses = [
                 training.row_loss(q, values)
                 for read in row["reads"]
@@ -272,14 +304,14 @@ def distributed_backward(rank, rendezvous, reads_per_backward):
                     read["questions"], read_logits(read, reference, "cpu"), strict=True
                 )
             ]
-            (torch.stack(losses).mean() / 2).backward()
+            (torch.stack(losses).mean() / 3).backward()
         for actual, expected in zip(model.parameters(), reference.parameters(), strict=True):
             torch.testing.assert_close(actual.grad, expected.grad)
     finally:
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("reads_per_backward", [1, 2])
+@pytest.mark.parametrize("reads_per_backward", [1, 2, None], ids=["serial", "grouped", "ddp"])
 def test_uneven_native_reads_match_single_process_gradients(tmp_path, reads_per_backward):
     mp.spawn(
         distributed_backward,

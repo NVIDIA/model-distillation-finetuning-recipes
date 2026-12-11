@@ -62,6 +62,29 @@ def test_receipt_rejects_mismatched_export_metadata(tmp_path, field, value, matc
         validator.verify_receipt(tmp_path)
 
 
+def test_receipt_accepts_replicated_native_lora_without_skipping_integrity_checks(tmp_path):
+    receipt, _ = checkpoint_fixture(tmp_path)
+    receipt.pop('prompt_module_sha256')
+    receipt.update(
+        fsdp2=False, native_decision=True, state_dict_implementation='replicated-ddp-rank-zero'
+    )
+    path = tmp_path / 'pure-pytorch-receipt.json'
+    path.write_text(json.dumps(receipt))
+    assert validator.verify_receipt(tmp_path, method='lora')[0] == receipt
+    for invalid in (
+        {'method': 'full'},
+        {'native_decision': False},
+        {'fsdp2': True},
+        {'fsdp2': 0},
+    ):
+        path.write_text(json.dumps(receipt | invalid))
+        with pytest.raises(ValueError, match='native LoRA'):
+            validator.verify_receipt(tmp_path)
+    path.write_text(json.dumps(receipt | {'model_sha256': 'wrong'}))
+    with pytest.raises(ValueError, match='model_sha256'):
+        validator.verify_receipt(tmp_path)
+
+
 def test_export_checksums_detect_configuration_tampering(tmp_path):
     checkpoint_fixture(tmp_path)
     config = tmp_path / 'config.json'
