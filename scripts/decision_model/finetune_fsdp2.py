@@ -22,7 +22,9 @@ import random
 import shutil
 import tempfile
 import time
+import warnings
 from datetime import timedelta
+from itertools import islice
 from pathlib import Path
 
 import torch
@@ -104,6 +106,15 @@ def option_shuffle_seed(
     if random.Random(f"canonical:{shuffle_seed}").random() < canonical_fraction:
         return None
     return shuffle_seed
+
+
+def supports_read_retention() -> bool:
+    from torch.distributed.fsdp import FSDPModule
+
+    return all(
+        callable(getattr(FSDPModule, name, None))
+        for name in ("set_reshard_after_forward", "set_reshard_after_backward")
+    )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -188,6 +199,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Process longest canonical examples first for batch-capacity testing",
     )
     parser.add_argument("--no-grad-checkpointing", action="store_true")
+    parser.add_argument(
+        "--fsdp-retain-between-reads",
+        action=argparse.BooleanOptionalAction,
+        help=(
+            "Keep gathered weights between native reads. Enabled by default for native full "
+            "fine-tuning without CPU offload; turn off to restore the lower-memory defaults."
+        ),
+    )
+    parser.add_argument(
+        "--native-reads-per-backward",
+        type=int,
+        help="Separate forwards per backward: defaults to 4 for native full tuning with retention, else 1",
+    )
     parser.add_argument("--no-save-best", action="store_true")
     parser.add_argument("--no-save-last", action="store_true")
     args = parser.parse_args(argv)
@@ -247,6 +271,32 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.packed_attention == "flex" and not args.packed_read:
         parser.error("--packed-attention flex requires --packed-read")
     check_native_decision(parser, args)
+    if args.native_reads_per_backward is not None and args.native_reads_per_backward < 1:
+        parser.error("--native-reads-per-backward must be positive")
+    retention_allowed = args.native_decision and not args.cpu_offload
+    retention_requested = args.fsdp_retain_between_reads is True
+    if retention_requested and not retention_allowed:
+        parser.error("--fsdp-retain-between-reads requires --native-decision without --cpu-offload")
+    if args.fsdp_retain_between_reads is None:
+        args.fsdp_retain_between_reads = retention_allowed and args.method == "full"
+    if args.fsdp_retain_between_reads and not supports_read_retention():
+        message = "This PyTorch version does not support FSDP2 read retention"
+        if retention_requested or (args.native_reads_per_backward or 1) > 1:
+            parser.error(message)
+        warnings.warn(f"{message}; using the lower-memory defaults", RuntimeWarning, stacklevel=2)
+        args.fsdp_retain_between_reads = False
+    fast_full = args.method == "full" and args.fsdp_retain_between_reads
+    if fast_full:
+        args.no_grad_checkpointing = True
+    if args.native_reads_per_backward is None:
+        args.native_reads_per_backward = 4 if fast_full else 1
+    if args.native_reads_per_backward > 1 and (
+        not args.fsdp_retain_between_reads or not args.no_grad_checkpointing
+    ):
+        parser.error(
+            "--native-reads-per-backward > 1 requires --fsdp-retain-between-reads "
+            "and --no-grad-checkpointing"
+        )
     if args.packed_attention == "flex" and args.attn_implementation != "flex_attention":
         parser.error("--packed-attention flex requires --attn-implementation flex_attention")
     for option in ("expected_lora_modules", "expected_trainable_parameters"):
@@ -563,22 +613,42 @@ def set_gradient_sync(scorer, synchronize):
         scorer.set_is_last_backward(synchronize)
 
 
-def native_backward(examples, valid, scorer, device, world, valid_count, kl_weight, synchronize):
+def native_backward(
+    examples,
+    valid,
+    scorer,
+    device,
+    world,
+    valid_count,
+    kl_weight,
+    synchronize,
+    *,
+    reads_per_backward=1,
+    retain_between_reads=False,
+):
     losses = torch.zeros(len(examples), device=device)
-    for index, read, real, last in aligned_reads(examples, device, world):
-        set_gradient_sync(scorer, synchronize and last)
-        logits = read_logits(read, scorer, device)
-        contribution = torch.stack(
-            [
-                row_loss(q, values, kl_weight)
-                for q, values in zip(read["questions"], logits, strict=True)
-            ]
-        ).sum() / len(examples[index]["questions"])
-        if real and valid[index]:
-            losses[index] += contribution.detach()
-        else:
-            contribution = contribution * 0
-        (contribution * (world / valid_count)).backward()
+    reads = aligned_reads(examples, device, world)
+    while group := list(islice(reads, reads_per_backward)):
+        final_group = synchronize and group[-1][3]
+        set_gradient_sync(scorer, final_group)
+        if retain_between_reads:
+            scorer.set_reshard_after_backward(final_group)
+        contributions = []
+        for index, read, real, _ in group:
+            logits = read_logits(read, scorer, device)
+            contribution = torch.stack(
+                [
+                    row_loss(q, values, kl_weight)
+                    for q, values in zip(read["questions"], logits, strict=True)
+                ]
+            ).sum() / len(examples[index]["questions"])
+            if real and valid[index]:
+                losses[index] += contribution.detach()
+            else:
+                contribution = contribution * 0
+            contributions.append(contribution)
+        loss = contributions[0] if len(group) == 1 else torch.stack(contributions).sum()
+        (loss * (world / valid_count)).backward()
     return losses
 
 
@@ -668,6 +738,10 @@ def resume_signature(
         settings["packed_read"] = True
     if getattr(args, "packed_attention", "dense") != "dense":
         settings["packed_attention"] = args.packed_attention
+    if args.fsdp_retain_between_reads:
+        settings["fsdp_retain_between_reads"] = True
+    if args.native_reads_per_backward > 1:
+        settings["native_reads_per_backward"] = args.native_reads_per_backward
     return {
         "settings": settings,
         "world_size": world,
@@ -1328,6 +1402,8 @@ def _run(argv: list[str] | None = None) -> None:
         padded = batch + [batch[-1]] * (padded_count - valid_count)
 
         optimizer.zero_grad(set_to_none=True)
+        if args.fsdp_retain_between_reads:
+            scorer.set_reshard_after_forward(False)
         losses = []
         valid_flags = []
         for microstep in range(microsteps):
@@ -1358,6 +1434,8 @@ def _run(argv: list[str] | None = None) -> None:
                         valid_count,
                         args.kl_weight,
                         synchronize,
+                        reads_per_backward=args.native_reads_per_backward,
+                        retain_between_reads=args.fsdp_retain_between_reads,
                     )
                 )
                 valid_flags.extend(local_valid)
@@ -1386,6 +1464,11 @@ def _run(argv: list[str] | None = None) -> None:
             losses.extend(loss.detach() for loss in micro_losses)
             valid_flags.extend(local_valid)
 
+        if args.fsdp_retain_between_reads:
+            # Last backward must restore shards for the optimizer and export;
+            # ordinary forward resharding applies again during validation.
+            scorer.set_reshard_after_forward(True)
+            fsdp2_inventory(scorer)
         grad_norm = torch.nn.utils.clip_grad_norm_(
             parameters, args.max_grad_norm, error_if_nonfinite=True
         )

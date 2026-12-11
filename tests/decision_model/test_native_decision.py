@@ -229,7 +229,7 @@ def test_native_backprop_updates_only_selected_parameters(method):
     assert any(p.grad.abs().sum() > 0 for p in model.parameters() if p.requires_grad)
 
 
-def distributed_backward(rank, rendezvous):
+def distributed_backward(rank, rendezvous, reads_per_backward):
     dist.init_process_group(
         "gloo", rank=rank, world_size=2, init_method=rendezvous, timeout=timedelta(seconds=40)
     )
@@ -241,14 +241,29 @@ def distributed_backward(rank, rendezvous):
         rows = [prepare(sample()), prepare(single_sample())]
         scorer = nn.parallel.DistributedDataParallel(model)
         sync = []
+        reshard = []
 
         def set_sync(flag):
             sync.append(flag)
             scorer.require_backward_grad_sync = flag
 
         scorer.set_requires_gradient_sync = set_sync
-        training.native_backward([rows[rank]], [True], scorer, "cpu", 2, 2, 0, True)
-        assert sync == [False, False, True]
+        scorer.set_reshard_after_backward = reshard.append
+        expected_sync = [False, False, True] if reads_per_backward == 1 else [False, True]
+        for final_microbatch in (False, True):
+            training.native_backward(
+                [rows[rank]],
+                [True],
+                scorer,
+                "cpu",
+                2,
+                4,
+                0,
+                final_microbatch,
+                reads_per_backward=reads_per_backward,
+                retain_between_reads=True,
+            )
+        assert reshard == sync == [False] * len(expected_sync) + expected_sync
         for row in rows:
             losses = [
                 training.row_loss(q, values)
@@ -264,8 +279,13 @@ def distributed_backward(rank, rendezvous):
         dist.destroy_process_group()
 
 
-def test_uneven_native_reads_match_single_process_gradients(tmp_path):
-    mp.spawn(distributed_backward, args=((tmp_path / "rendezvous").as_uri(),), nprocs=2)
+@pytest.mark.parametrize("reads_per_backward", [1, 2])
+def test_uneven_native_reads_match_single_process_gradients(tmp_path, reads_per_backward):
+    mp.spawn(
+        distributed_backward,
+        args=((tmp_path / "rendezvous").as_uri(), reads_per_backward),
+        nprocs=2,
+    )
 
 
 def test_decision_config_overrides_set_existing_fields_and_change_the_record():

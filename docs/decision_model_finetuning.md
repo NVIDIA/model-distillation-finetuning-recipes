@@ -69,13 +69,28 @@ reload only if the model's `from_pretrained` loads that subclass (remote-code
 decision models typically do); Transformers' default loader keeps only the base
 `DecisionConfig` fields. Each native forward processes one prepared read. A
 per-device batch can include several rows, and `--max-tokens` applies to each read.
-Every FSDP rank runs the same number of forward and backward passes per microbatch,
-even when rows prepare
-different numbers of reads. `--packed-read` (section 6) is the prompt-module
-packer; with `--native-decision`, choose the layout through `--decision-config`.
+Every FSDP rank runs the same number of forward and backward passes per
+microbatch, even when rows prepare different numbers of reads. `--packed-read`
+(section 6) is the prompt-module packer; with `--native-decision`, choose the
+layout through `--decision-config`.
 `--native-decision --packed-read` still works as a deprecated alias for
 `--decision-config decision_attention_layout=state_sees_no_questions`. Backbones
 expose `model.layers` and `model.norm` (or `encoder.layers` and `encoder.norm`).
+
+By default, native full fine-tuning without CPU offload keeps gathered weights
+between reads in an optimizer step, disables gradient checkpointing, and runs
+up to four separate forwards per backward pass. This saves FSDP communication
+and backward overhead but uses more GPU memory. LoRA, CPU offload, and
+prompt-module defaults are unchanged. PyTorch versions without runtime FSDP2
+reshard controls warn and use the lower-memory path.
+
+If GPU memory is tight, set `--native-reads-per-backward 1` to retain weights
+without grouping, or `--no-fsdp-retain-between-reads` to restore the previous
+defaults (including gradient checkpointing unless explicitly disabled). Check
+peak memory with representative long inputs. These settings do not change the
+optimizer batch size, checkpoint code, or validation readout. Keep the same
+settings when resuming; for runs started before this default changed, add
+`--no-fsdp-retain-between-reads` to the original full-tuning command.
 
 ### Prompt-module interface
 
