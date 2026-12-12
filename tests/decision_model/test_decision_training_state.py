@@ -175,9 +175,7 @@ def test_explicit_grouped_requires_reshard_controls(training_inputs, tmp_path, m
     assert "does not support FSDP2 read retention" in capsys.readouterr().err
 
 
-def test_read_scheduling_preserves_legacy_resume_signature(
-    training_inputs, tmp_path, monkeypatch
-):
+def test_read_scheduling_preserves_legacy_resume_signature(training_inputs, tmp_path, monkeypatch):
     monkeypatch.setattr(training, "supports_read_retention", lambda: True)
     argv = [*command(training_inputs, tmp_path / "run", method="full"), "--native-decision"]
     argv.remove("--no-grad-checkpointing")
