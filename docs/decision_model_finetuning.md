@@ -612,12 +612,27 @@ Tests use synthetic fixtures and require no model downloads:
 python -m pytest -m "not gpu and not distributed and not slow and not requires_model"
 ```
 
+## GPU checks
+
 To exercise native full and LoRA fine-tuning, export, reload, and evaluation
-with your own checkpoint, set its local snapshot path. The test uses up to two
-visible NVIDIA GPUs and writes a full export for each method. Optionally set
-`DECISION_CONFIG=NAME=VALUE` to train the LoRA case with one decision-config
-setting; the test checks that the export saved it.
+with your own checkpoint, set its local snapshot path. The basic smoke tests
+use up to two visible NVIDIA GPUs and write a full export for each method.
+Optionally set `DECISION_CONFIG=NAME=VALUE` to check that a LoRA export
+preserves an override.
 
 ```bash
-DECISION_CHECKPOINT=/models/decision-model python -m pytest -q tests/decision_model/test_native_checkpoint_gpu.py
+DECISION_CHECKPOINT=/models/decision-model \
+  python -m pytest -q tests/decision_model/test_native_checkpoint_gpu.py -k finetune_and_reload
+```
+
+The distributed cases use two GPUs by default (`DECISION_GPU_WORLD_SIZE=4` for
+four). They check grouped full tuning and DDP LoRA with uneven reads, gradient
+accumulation, and a padded tail. Use a model configuration that prepares the
+two test questions as separate reads. See the [test file](../tests/decision_model/test_native_checkpoint_gpu.py)
+for the grouped and pre-change resume checks and their disk-space requirements.
+
+```bash
+DECISION_CHECKPOINT=/models/decision-model DECISION_GPU_WORLD_SIZE=4 \
+  python -m pytest -q tests/decision_model/test_native_checkpoint_gpu.py \
+  -k "grouped_full or ddp_lora"
 ```
