@@ -69,7 +69,9 @@ def test_shared_input_reuses_one_matmul_and_keeps_gradients_close(monkeypatch):
                 seeds = tuple(torch.randn_like(output) for output in eager)
                 eager_grads, fused_grads = [
                     torch.autograd.grad(
-                        outputs, (*x_and_y, *(p for p in model.parameters() if p.requires_grad)), seeds
+                        outputs,
+                        (*x_and_y, *(p for p in model.parameters() if p.requires_grad)),
+                        seeds,
                     )
                     for model, outputs in ((stock, eager), (fused, candidate))
                 ]
@@ -81,7 +83,7 @@ def test_shared_input_reuses_one_matmul_and_keeps_gradients_close(monkeypatch):
                         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
             with pytest.raises(RuntimeError, match="interrupted"):
                 fused(*x_and_y, "abort")
-            group, = owners[0].groups
+            (group,) = owners[0].groups
             assert group.inputs is group.parts is None
             assert group.weight is not None
             for context in (torch.inference_mode(), torch.autocast("cpu", dtype=torch.bfloat16)):

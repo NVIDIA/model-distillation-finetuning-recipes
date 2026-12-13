@@ -48,11 +48,14 @@ class _SharedInput:
         if (
             not _eligible(inputs, a)
             or index != self.next_index
-            or (index != 0 and (
-                inputs is not self.inputs
-                or inputs._version != self.version
-                or inputs.requires_grad != self.requires_grad
-            ))
+            or (
+                index != 0
+                and (
+                    inputs is not self.inputs
+                    or inputs._version != self.version
+                    or inputs.requires_grad != self.requires_grad
+                )
+            )
         ):
             self.blocked = True
             self.clear_parts()
@@ -98,7 +101,6 @@ class _Siblings:
     def observe(self, member, inputs, a):
         if self.depth == 1 and _eligible(inputs, a):
             self.pending.append((member, inputs, inputs._version, inputs.requires_grad))
-        return None
 
     def end(self, parent, args, output):
         if not self.depth:
