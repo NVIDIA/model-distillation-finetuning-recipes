@@ -282,9 +282,21 @@ during fine-tuning, add `--eval "$VALIDATION_JSONL" --eval-every <steps>` and om
 Use your BF16 decision checkpoint with its default decision config. For a Hub
 checkpoint, set `MODEL_REVISION` to the reviewed commit SHA.
 
-The learning rates are starting points for validation on your data,
-not defaults for other checkpoints. The matched batch is 768 (192 rows per GPU),
-with one epoch, 5% warmup, and up to 8,192 tokens per prepared read.
+The learning rates were selected on validation
+data for this example; tune them for your own data and checkpoint. The matched
+batch is 768 (192 rows per GPU), with one epoch, 5% warmup, and up to 8,192
+tokens per prepared read.
+
+- **LoRA uses DDP.** LoRA updates fewer parameters, but the adapters add many
+  small matrix multiplies to the forward and backward passes. DDP doesn't remove
+  that compute. When the frozen backbone fits on each GPU, keeping a local
+  copy avoids gathering backbone weights, and only the adapter gradients are
+  synchronized once per optimizer step.
+- **Full fine-tuning uses grouped FSDP2.** Sharding saves memory when training
+  the backbone, and the grouped schedule reuses gathered weights across reads.
+
+These choices were benchmarked on this BF16 setup. The generic CLI defaults
+are unchanged.
 
 ```bash
 BF16_ARGS=(
@@ -300,7 +312,7 @@ if [[ ! -d "$CHECKPOINT" ]]; then
 fi
 
 torchrun --standalone --nproc-per-node=4 --module scripts.decision_model.finetune_fsdp2 \
-  "${BF16_ARGS[@]}" --method full --fsdp-read-schedule grouped --lr 4e-6 \
+  "${BF16_ARGS[@]}" --method full --fsdp-read-schedule grouped --lr 5e-6 \
   --output "$RUN_ROOT/full-bf16"
 
 torchrun --standalone --nproc-per-node=4 --module scripts.decision_model.finetune_fsdp2 \
@@ -328,6 +340,12 @@ split before selecting a run. Do not choose settings on the held-out test split.
   the last backward of each optimizer step, and disables activation
   checkpointing. Use FSDP2 when you need sharding, `--cpu-offload`, or
   distributed save/resume. Both backends export merged Hugging Face weights.
+- **DDP adapter fusion:** During native BF16 DDP training with zero LoRA
+  dropout, sibling adapters that receive the same input can share their first
+  matrix multiply. The recipe detects this at runtime, without relying on
+  projection names. It uses the separate multiplies when reuse is unsafe.
+  Adapter targets, inference, and the export format are unchanged. The fused
+  gradient accumulation can produce small floating-point differences.
 - **DDP rank balance:** Native DDP LoRA balances complete microbatches by
   canonical read length when LoRA dropout is zero and `--length-ordered` is
   off. It keeps batch membership and option-shuffle seeds unchanged, but a

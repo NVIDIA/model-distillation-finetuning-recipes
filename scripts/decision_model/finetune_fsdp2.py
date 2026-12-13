@@ -40,6 +40,7 @@ from scripts.decision_model.checkpoint_manifest import (
     weight_manifest,
 )
 from scripts.decision_model.cli import add_native_decision_argument, check_native_decision
+from scripts.decision_model.lora_shared_input import install_shared_input_lora
 from scripts.decision_model.native import (
     NativeRows,
     NativeScorer,
@@ -443,18 +444,26 @@ class LoRALinear(nn.Module):
         self.lora_A = nn.Parameter(torch.empty(rank, base.in_features, dtype=torch.float32))
         self.lora_B = nn.Parameter(torch.zeros(base.out_features, rank, dtype=torch.float32))
         self._compute_weights: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._shared_input = None
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
         for parameter in self.base.parameters():
             parameter.requires_grad = False
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
         a, b = self._compute_weights or (self.lora_A, self.lora_B)
-        residual = F.linear(F.linear(self.dropout(inputs), a), b)
+        low = (
+            self._shared_input(inputs, a)
+            if self._shared_input is not None and self._compute_weights is not None
+            else None
+        )
+        if low is None:
+            low = F.linear(self.dropout(inputs), a)
+        residual = F.linear(low, b)
         return self.base(inputs) + residual * self.scaling
 
 
 @contextmanager
-def lora_compute_weights(layers: tuple[LoRALinear, ...]):
+def lora_compute_weights(layers: tuple[LoRALinear, ...], shared_inputs=()):
     """Reuse compute-dtype views of the FP32 adapters within one step or no-grad eval."""
     try:
         for layer in layers:
@@ -462,8 +471,12 @@ def lora_compute_weights(layers: tuple[LoRALinear, ...]):
             # The dtype cast saves no tensors for backward, so each serial read
             # can reuse it and accumulate its gradient into the FP32 adapter.
             layer._compute_weights = (layer.lora_A.to(dtype), layer.lora_B.to(dtype))
+        for owner in shared_inputs:
+            owner.active = True
         yield
     finally:
+        for owner in shared_inputs:
+            owner.reset_step()
         for layer in layers:
             layer._compute_weights = None
 
@@ -1275,7 +1288,10 @@ def _run(argv: list[str] | None = None) -> None:
         )
 
     replicated = args.lora_backend == "ddp"
+    shared_inputs = ()
     if replicated:
+        if args.native_decision and args.dropout == 0:
+            shared_inputs = install_shared_input_lora(model, LoRALinear)
         scorer = DistributedDataParallel(
             scorer.to(device),
             device_ids=[device.index],
@@ -1407,6 +1423,7 @@ def _run(argv: list[str] | None = None) -> None:
         "modified_modules_or_parameters": len(modified),
         "trainable_parameters": trainable_parameter_count,
         "implementation": "ddp" if replicated else "fsdp2",
+        "lora_shared_input_candidates": len(shared_inputs),
         "fsdp2_implementation": None if replicated else scorer._fsdp2_implementation,
         "code_commit": os.environ.get("CODE_COMMIT", "unknown"),
         "container_image": os.environ.get("CONTAINER_IMAGE", "unknown"),
@@ -1493,7 +1510,7 @@ def _run(argv: list[str] | None = None) -> None:
             scorer.set_reshard_after_forward(False)
         losses = []
         valid_flags = []
-        with lora_compute_weights(lora_layers):
+        with lora_compute_weights(lora_layers, shared_inputs):
             for microstep in range(microsteps):
                 local_start = microstep * microbatch_capacity + rank * args.per_device_batch_size
                 local_slots = range(
