@@ -224,8 +224,8 @@ Split metadata records counts, checksums, and the stratification result.
 
 ## 2. Fine-tune
 
-The prompt-module examples start with four GPUs, one row per GPU, and a global
-batch of four. Tune the batch size for your model, data, and GPU memory.
+The examples start with one row on each of four GPUs for a global batch of four.
+Tune the batch size for your model, data, and GPU memory.
 
 `--epochs 1` runs one pass over the train data. The script calculates the
 optimizer-step count from the usable dataset size and global batch. Change
@@ -284,10 +284,10 @@ during fine-tuning, add `--eval "$VALIDATION_JSONL" --eval-every <steps>` and om
 Use your BF16 decision checkpoint with its default decision config. For a Hub
 checkpoint, set `MODEL_REVISION` to the reviewed commit SHA.
 
-The learning rates were selected on validation
-data for this workload. Both runs use batch 768 (192 rows per GPU), one epoch,
-5% warmup, and up to 8,192 tokens per prepared read. Recheck learning rate,
-throughput, and memory for your own data, checkpoint, and hardware.
+With the bundled 12 training rows, a global batch of 4 gives three optimizer
+steps per epoch when all rows fit the token limit. The larger four-GPU run
+used `--batch 768 --per-device-batch-size 192`. Check the learning rate on
+validation data when changing the checkpoint or batch size.
 
 - **LoRA uses DDP.** LoRA updates fewer parameters, but the adapters add many
   small matrix multiplies to the forward and backward passes. DDP doesn't remove
@@ -306,7 +306,7 @@ BF16_ARGS=(
   --checkpoint "$CHECKPOINT"
   --train "$TRAIN_JSONL"
   --attn-implementation sdpa --max-tokens 8192
-  --batch 768 --per-device-batch-size 192
+  --batch 4 --per-device-batch-size 1
   --epochs 1 --warmup 0.05 --seed 101 --no-save-best
 )
 if [[ ! -d "$CHECKPOINT" ]]; then
@@ -323,7 +323,7 @@ torchrun --standalone --nproc-per-node=4 --module scripts.decision_model.finetun
 ```
 
 Both commands export `${METHOD}-bf16/last` under `$RUN_ROOT`. Follow
-[export validation](#4-export-and-validate) and [dev scoring](#5-evaluate-and-score)
+[export validation](#4-export-and-validate) and [validation scoring](#5-evaluate-and-score)
 before choosing a run.
 
 ### Advanced training controls
@@ -475,7 +475,7 @@ add a run name to `EVAL_DIR` when comparing multiple candidates for one method.
 
 ```bash
 export EVAL_JSONL="$VALIDATION_JSONL"
-export EVAL_DIR="$RESULTS_ROOT/${METHOD}-dev"
+export EVAL_DIR="$RESULTS_ROOT/${METHOD}-validation"
 ```
 
 Run the evaluator:
@@ -594,7 +594,7 @@ CUDA_VISIBLE_DEVICES=0 python -m scripts.decision_model.validate_checkpoint \
 python -m scripts.decision_model.evaluate \
   --checkpoint "$RUN_ROOT/lora-packed/last" \
   --input "$VALIDATION_JSONL" \
-  --output-dir "$RESULTS_ROOT/lora-packed-dev" \
+  --output-dir "$RESULTS_ROOT/lora-packed-validation" \
   --gpus 0,1,2,3 \
   --packed-read
 ```
@@ -641,15 +641,17 @@ Each question gets the same token IDs, positions, and attention as in a
 one-question pack of the same state. When the references hold
 `reference.targets`, the scorer reports accuracy, log loss, and Brier score per
 question, accuracy by question key, and the share of rows with every question
-correct. `--taxonomy` is optional for these references:
+correct. The bundled single-question rows require `--taxonomy`. You can omit
+it for references with per-question targets.
 
 ```bash
 python -m scripts.decision_model.score \
   --references "$VALIDATION_JSONL" \
-  --predictions "$RESULTS_ROOT/lora-packed-dev/predictions.jsonl" \
-  --run-metadata "$RESULTS_ROOT/lora-packed-dev/run.json" \
-  --output-json "$RESULTS_ROOT/lora-packed-dev/score.json" \
-  --output-markdown "$RESULTS_ROOT/lora-packed-dev/score.md"
+  --taxonomy "$TAXONOMY" \
+  --predictions "$RESULTS_ROOT/lora-packed-validation/predictions.jsonl" \
+  --run-metadata "$RESULTS_ROOT/lora-packed-validation/run.json" \
+  --output-json "$RESULTS_ROOT/lora-packed-validation/score.json" \
+  --output-markdown "$RESULTS_ROOT/lora-packed-validation/score.md"
 ```
 
 ## CPU checks
