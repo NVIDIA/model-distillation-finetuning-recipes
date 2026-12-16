@@ -278,10 +278,9 @@ equivalence and end-to-end training/export checks are required.
 
 ## 9. Decision model recipe
 
-Use a reviewed, user-supplied checkpoint and prompt module with the
-[decision model recipe](decision_model_finetuning.md). Record the actual image
-digest, source revision/dirty state, topology, and model/data/prompt checksums
-using the run manifest above.
+Use a reviewed checkpoint with the native decision interface or a supplied
+prompt module. Follow the [decision model guide](decision_model_finetuning.md)
+and record the runtime, source revision, topology, and model/data checksums.
 
 Validate both LoRA and full fine-tuning on the target NVIDIA GPUs:
 
@@ -289,19 +288,15 @@ Validate both LoRA and full fine-tuning on the target NVIDIA GPUs:
   and disjoint IDs. Use validation for checkpoint selection.
 - Run at least one forward/backward/optimizer update and check finite loss,
   gradients, and the recorded parameter update.
-- Compare an uninterrupted run with checkpoint/resume using identical inputs,
-  settings, and topology. Check the resumed step, learning rate, data order,
-  and preservation of the best validation checkpoint.
+- For FSDP2, compare an uninterrupted run with save/resume using the same
+  inputs, settings, and topology. Check step, learning rate, data order, and
+  best-checkpoint state. DDP LoRA does not support save/resume or CPU offload.
 - Export and reload each checkpoint in a fresh process. Check the manifest,
-  merged LoRA weights, and encoder/shared-readout agreement with recorded
-  numerical tolerances.
-- Compare padded batches against individual unpadded examples. Record peak
-  memory and throughput for both methods at the same batch sizes.
-  In fp32 (TF32 off) the two should agree to about 1e-4. In bf16, unpadded
-  reads skip the attention mask to match serving exactly, while padded reads
-  use the masked kernel, so expect differences of about one bf16 step of the
-  logit (up to 0.125 on an 8B base checkpoint and 0.31 after fine-tuning) with no change in the
-  predicted option.
+  merged LoRA weights, and score agreement: against `model.decide()` for the
+  native interface, or against the encoder for the prompt module.
+- Exercise representative long reads and a partially filled final batch.
+  For a prompt module, also compare padded and unpadded inference. Record
+  throughput and peak GPU memory for each method and batch size.
 - Finalize checkpoint choices on validation, then evaluate the untouched test
   split with complete prediction coverage.
 
@@ -349,7 +344,8 @@ On one node with two NVIDIA GPUs, use a checkpoint that loads with
 multi-question rows, so ranks prepare different numbers of reads. Add any
 `--decision-config NAME=VALUE` settings the checkpoint needs. A two-rank run
 exercises distributed preprocessing, aligned forward/backward counts, export,
-reload, and the comparison with `model.decide()`.
+reload, and the comparison with `model.decide()`. For DDP LoRA and grouped
+FSDP2 specifically, use the [distributed GPU checks](decision_model_finetuning.md#gpu-checks).
 
 ```bash
 torchrun --standalone --nproc-per-node=2 --module scripts.decision_model.finetune_fsdp2 \

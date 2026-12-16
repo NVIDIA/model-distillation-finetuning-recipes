@@ -61,8 +61,17 @@ def verify_receipt(
     receipt = json.loads((checkpoint / "pure-pytorch-receipt.json").read_text())
     if not isinstance(receipt, dict):
         raise ValueError("checkpoint receipt must be a JSON object")
-    if receipt.get("fsdp2") is not True:
-        raise ValueError("checkpoint receipt does not identify FSDP2 training")
+    replicated = receipt.get("state_dict_implementation") == "replicated-ddp-rank-zero"
+    if replicated:
+        if (
+            receipt.get("fsdp2") is not False
+            or receipt.get("method") != "lora"
+            or receipt.get("native_decision") is not True
+            or prompt_module is not None
+        ):
+            raise ValueError("replicated DDP receipt must identify native LoRA training")
+    elif receipt.get("fsdp2") is not True:
+        raise ValueError("checkpoint receipt does not identify FSDP2 or native LoRA DDP training")
     if receipt.get("method") not in {"lora", "full"}:
         raise ValueError("checkpoint receipt has an unsupported method")
     if method and receipt["method"] != method:

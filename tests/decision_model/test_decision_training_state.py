@@ -127,6 +127,76 @@ def test_native_resume_tracks_template_and_interface(training_inputs, tmp_path):
     assert expected != training.resume_signature(args, 1, 2, None)
 
 
+@pytest.mark.parametrize(
+    ("method", "flags"),
+    [
+        ("full", []),
+        ("full", ["--native-decision", "--cpu-offload"]),
+        ("lora", ["--native-decision"]),
+    ],
+)
+def test_native_read_scheduling_rejects_unsupported_settings(
+    training_inputs, tmp_path, capsys, method, flags
+):
+    argv = command(training_inputs, tmp_path / "native", method=method)
+    with pytest.raises(SystemExit):
+        training.parse_args([*argv, *flags, "--fsdp-read-schedule", "grouped"])
+    assert "requires --native-decision and --method full without --cpu-offload" in (
+        capsys.readouterr().err
+    )
+
+
+@pytest.mark.parametrize(
+    ("method", "flags", "expected"),
+    [
+        ("full", ["--native-decision"], ("legacy", False)),
+        ("full", ["--native-decision", "--fsdp-read-schedule", "grouped"], ("grouped", True)),
+        ("full", ["--native-decision", "--no-grad-checkpointing"], ("legacy", True)),
+        ("full", ["--native-decision", "--cpu-offload"], ("legacy", False)),
+        ("full", [], ("legacy", False)),
+        ("lora", ["--native-decision"], ("legacy", False)),
+    ],
+)
+def test_read_scheduling_defaults(training_inputs, tmp_path, monkeypatch, method, flags, expected):
+    monkeypatch.setattr(training, "supports_read_retention", lambda: True)
+    argv = command(training_inputs, tmp_path / "run", method=method)
+    argv.remove("--no-grad-checkpointing")
+    args = training.parse_args([*argv, *flags])
+    assert (args.fsdp_read_schedule, args.no_grad_checkpointing) == expected
+
+
+def test_explicit_grouped_requires_reshard_controls(training_inputs, tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(training, "supports_read_retention", lambda: False)
+    argv = [*command(training_inputs, tmp_path / "run", method="full"), "--native-decision"]
+    argv.remove("--no-grad-checkpointing")
+    assert training.parse_args(argv).fsdp_read_schedule == "legacy"
+    with pytest.raises(SystemExit):
+        training.parse_args([*argv, "--fsdp-read-schedule", "grouped"])
+    assert "does not support FSDP2 read retention" in capsys.readouterr().err
+
+
+def test_read_scheduling_preserves_legacy_resume_signature(training_inputs, tmp_path, monkeypatch):
+    monkeypatch.setattr(training, "supports_read_retention", lambda: True)
+    argv = [*command(training_inputs, tmp_path / "run", method="full"), "--native-decision"]
+    argv.remove("--no-grad-checkpointing")
+
+    def settings(*flags):
+        args = training.parse_args([*argv, *flags])
+        return training.resume_signature(args, 1, 2, None)["settings"]
+
+    legacy = settings()
+    assert legacy == settings("--fsdp-read-schedule", "legacy")
+    assert not legacy["no_grad_checkpointing"]
+    assert "fsdp_retain_between_reads" not in legacy
+    assert "native_reads_per_backward" not in legacy
+    assert settings("--fsdp-read-schedule", "grouped") == {
+        **legacy,
+        "no_grad_checkpointing": True,
+        "fsdp_retain_between_reads": True,
+        "native_reads_per_backward": 4,
+    }
+
+
 def test_native_packed_read_alias_keeps_the_resume_signature_of_earlier_runs(
     training_inputs, tmp_path
 ):

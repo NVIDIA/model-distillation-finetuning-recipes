@@ -144,6 +144,106 @@ def test_lora_forward_and_adapter_gradients():
     assert base.weight.grad is None
 
 
+def test_lora_reuses_bf16_compute_weights_with_fp32_gradients():
+    layer = TRAINER.LoRALinear(nn.Linear(4, 3, dtype=torch.bfloat16), rank=2, alpha=4, dropout=0)
+    with torch.no_grad():
+        layer.lora_A.fill_(1)
+        layer.lora_B.fill_(0.5)
+    optimizer = torch.optim.SGD([layer.lora_A, layer.lora_B], lr=0.125)
+    inputs = torch.ones(1, 4, dtype=torch.bfloat16)
+    with TRAINER.lora_compute_weights((layer,)):
+        initial = layer(inputs).detach()
+        layer(inputs).float().sum().backward()
+        layer(inputs * 2).float().sum().backward()
+    torch.testing.assert_close(layer.lora_A.grad, torch.full((2, 4), 9.0))
+    torch.testing.assert_close(layer.lora_B.grad, torch.full((3, 2), 24.0))
+    assert layer.base.weight.grad is None
+    assert layer._compute_weights is None
+    optimizer.step()
+    optimizer.zero_grad(set_to_none=True)
+    with torch.no_grad(), TRAINER.lora_compute_weights((layer,)):
+        assert not torch.equal(initial, layer(inputs))
+    assert layer._compute_weights is None
+
+
+@pytest.mark.parametrize(
+    ("method", "extra", "message"),
+    [
+        ("lora", [], "requires --native-decision"),
+        ("full", ["--native-decision"], "requires --native-decision and --method lora"),
+        ("lora", ["--native-decision", "--cpu-offload"], "does not support"),
+        ("lora", ["--native-decision", "--resume", "dcp"], "does not support"),
+        ("lora", ["--native-decision", "--save-dcp", "dcp"], "does not support"),
+    ],
+)
+def test_replicated_lora_rejects_unsupported_modes(method, extra, message, capsys):
+    with pytest.raises(SystemExit):
+        TRAINER.parse_args(
+            [
+                "--checkpoint",
+                "base",
+                "--train",
+                "data",
+                "--output",
+                "run",
+                "--method",
+                method,
+                "--lora-backend",
+                "ddp",
+                *extra,
+            ]
+        )
+    assert message in capsys.readouterr().err
+
+
+def test_replicated_lora_opts_in_without_gradient_checkpointing():
+    args = [
+        "--checkpoint",
+        "base",
+        "--train",
+        "data",
+        "--output",
+        "run",
+        "--method",
+        "lora",
+        "--native-decision",
+    ]
+    default = TRAINER.parse_args(args)
+    assert default.lora_backend == "fsdp2" and not default.no_grad_checkpointing
+    assert not default.lora_balance_by_length
+    ddp_args = [*args, "--lora-backend", "ddp"]
+    replicated = TRAINER.parse_args(ddp_args)
+    assert replicated.lora_backend == "ddp" and replicated.no_grad_checkpointing
+    assert replicated.lora_balance_by_length
+    for extra in (
+        ["--no-lora-balance-by-length"],
+        ["--dropout", "0.1"],
+        ["--length-ordered"],
+    ):
+        assert not TRAINER.parse_args([*ddp_args, *extra]).lora_balance_by_length
+    with pytest.raises(SystemExit):
+        TRAINER.parse_args([*args, "--no-lora-balance-by-length"])
+    with pytest.raises(SystemExit):
+        TRAINER.parse_args([*ddp_args, "--lora-balance-by-length"])
+
+
+def test_rank_balancing_keeps_microbatch_membership_order_and_partial_tail():
+    batch = list(range(19))
+    lengths = list(range(1, 20))
+    balanced = TRAINER.balance_rank_rows(batch, lengths, world=2, per_device=4, step=0)
+    assert balanced == TRAINER.balance_rank_rows(batch, lengths, world=2, per_device=4, step=0)
+    assert balanced != batch
+    for start in (0, 8):
+        group = balanced[start : start + 8]
+        assert sorted(group) == batch[start : start + 8]
+        first, second = group[:4], group[4:]
+        assert first == sorted(first) and second == sorted(second)
+        assert sum(lengths[i] for i in first) == sum(lengths[i] for i in second)
+    assert balanced[16:] == batch[16:]
+    assert TRAINER.balance_rank_rows(batch, lengths, world=1, per_device=4, step=0) == batch
+    assert TRAINER.balance_rank_rows(batch[:3], lengths, world=2, per_device=4, step=0) == batch[:3]
+
+
 def test_batched_padding_matches_independent_noncausal_forwards():
     torch.manual_seed(7)
     scorer = TRAINER.Scorer(MaskAwareDecisionModel())

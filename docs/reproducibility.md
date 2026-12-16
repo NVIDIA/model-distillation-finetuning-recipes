@@ -45,8 +45,8 @@ environment:
 For a release candidate, smoke-test LoRA and distillation on both supported
 model types, checkpoint/resume, final export, and multi-node launch.
 Also validate LoRA and full decision-model fine-tuning, stratified three-way
-splits, resume, export/reload, and final test evaluation as described in the
-[GPU checklist](gpu_validation.md#9-decision-model-recipe).
+splits, FSDP2 save/resume, export/reload, and final test evaluation as described
+in the [GPU checklist](gpu_validation.md#9-decision-model-recipe).
 Compare losses and metrics with tolerances appropriate to bfloat16 and the
 selected kernels; bitwise identity is not generally expected across hardware
 or software stacks.

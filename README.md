@@ -1,7 +1,7 @@
 # Model Distillation and Fine-Tuning Recipes
 
 Reference PyTorch recipes for LoRA supervised fine-tuning, logit-based
-knowledge distillation, and decision-model fine-tuning with FSDP2. The code is
+knowledge distillation, and decision-model fine-tuning. The code is
 intentionally compact: Hugging Face models, PEFT adapters, `torch.distributed`,
 and explicit training loops without a trainer framework.
 
@@ -141,10 +141,10 @@ size; the script validates these requirements before sharding.
 ## Decision model fine-tuning
 
 Fine-tune a compatible user-supplied decision model with LoRA or full decoder
-updates. Supply the checkpoint and tokenizer, and use its Transformers decision
-interface or a model-specific prompt module.
-See the [recipe](docs/decision_model_finetuning.md) for setup,
-train/validation/test splits, checkpoint selection, and evaluation.
+updates using its Transformers decision interface or a model-specific prompt
+module. The [decision model guide](docs/decision_model_finetuning.md) covers
+setup, splits, and evaluation. The [BF16 example on four GB200s](docs/decision_model_finetuning.md#native-bf16-example-on-four-gb200s)
+shows native DDP LoRA and grouped FSDP2 full fine-tuning.
 
 ## Container
 

@@ -2,7 +2,7 @@
 # Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Fine-tune decision models with LoRA or full decoder updates using FSDP2.
+"""Fine-tune decision models with FSDP2 or replicated native LoRA with DDP.
 
 Fine-tuning optimizes hard- or soft-target cross-entropy over option-code logits
 at a trailing mask token. With --packed-read, each row's questions are read in
@@ -22,13 +22,16 @@ import random
 import shutil
 import tempfile
 import time
+from contextlib import contextmanager, nullcontext
 from datetime import timedelta
+from itertools import islice
 from pathlib import Path
 
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
 from torch import nn
+from torch.nn.parallel import DistributedDataParallel
 
 from scripts.decision_model.checkpoint_manifest import (
     file_sha256,
@@ -37,6 +40,7 @@ from scripts.decision_model.checkpoint_manifest import (
     weight_manifest,
 )
 from scripts.decision_model.cli import add_native_decision_argument, check_native_decision
+from scripts.decision_model.lora_shared_input import install_shared_input_lora
 from scripts.decision_model.native import (
     NativeRows,
     NativeScorer,
@@ -90,6 +94,7 @@ LORA_TARGETS = (
     "up_proj",
     "down_proj",
 )
+GROUPED_FSDP_READS = 4
 
 
 def option_shuffle_seed(
@@ -106,10 +111,32 @@ def option_shuffle_seed(
     return shuffle_seed
 
 
+def supports_read_retention() -> bool:
+    from torch.distributed.fsdp import FSDPModule
+
+    return all(
+        callable(getattr(FSDPModule, name, None))
+        for name in ("set_reshard_after_forward", "set_reshard_after_backward")
+    )
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     add_native_decision_argument(parser)
     parser.add_argument("--method", choices=("lora", "full"), required=True)
+    parser.add_argument(
+        "--lora-backend",
+        choices=("fsdp2", "ddp"),
+        default="fsdp2",
+        help="Use ddp to replicate a native LoRA model that fits on each GPU",
+    )
+    parser.add_argument(
+        "--no-lora-balance-by-length",
+        dest="lora_balance_by_length",
+        action="store_false",
+        default=None,
+        help="Disable automatic length balancing in native DDP LoRA",
+    )
     parser.add_argument("--checkpoint", required=True)
     parser.add_argument("--model-revision", default="")
     parser.add_argument("--train", required=True)
@@ -147,7 +174,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--per-device-batch-size",
         type=int,
         default=1,
-        help="Examples processed together on each GPU before gradient accumulation",
+        help="Rows assigned to each GPU per accumulation microstep (native reads run separately)",
     )
     parser.add_argument("--epochs", type=float, default=1.0)
     parser.add_argument("--max-steps", type=int, default=0)
@@ -188,6 +215,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Process longest canonical examples first for batch-capacity testing",
     )
     parser.add_argument("--no-grad-checkpointing", action="store_true")
+    parser.add_argument(
+        "--fsdp-read-schedule",
+        choices=("legacy", "grouped"),
+        default="legacy",
+        help=(
+            "Native full tuning: grouped retains gathered weights and groups forwards per "
+            "backward without activation checkpointing; legacy uses less GPU memory (default)"
+        ),
+    )
     parser.add_argument("--no-save-best", action="store_true")
     parser.add_argument("--no-save-last", action="store_true")
     args = parser.parse_args(argv)
@@ -247,6 +283,30 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     if args.packed_attention == "flex" and not args.packed_read:
         parser.error("--packed-attention flex requires --packed-read")
     check_native_decision(parser, args)
+    if args.fsdp_read_schedule == "grouped":
+        if not args.native_decision or args.method != "full" or args.cpu_offload:
+            parser.error(
+                "--fsdp-read-schedule grouped requires --native-decision and --method full "
+                "without --cpu-offload"
+            )
+        if not supports_read_retention():
+            parser.error(
+                "This PyTorch version does not support FSDP2 read retention; "
+                "use --fsdp-read-schedule legacy"
+            )
+        args.no_grad_checkpointing = True
+    if args.lora_backend == "ddp":
+        if not args.native_decision or args.method != "lora":
+            parser.error("--lora-backend ddp requires --native-decision and --method lora")
+        if args.cpu_offload or args.resume or args.save_dcp:
+            parser.error(
+                "--lora-backend ddp does not support --cpu-offload, --resume, or --save-dcp"
+            )
+        args.no_grad_checkpointing = True
+    elif args.lora_balance_by_length is False:
+        parser.error("--no-lora-balance-by-length requires --lora-backend ddp")
+    can_balance = args.lora_backend == "ddp" and args.dropout == 0 and not args.length_ordered
+    args.lora_balance_by_length = can_balance and args.lora_balance_by_length is not False
     if args.packed_attention == "flex" and args.attn_implementation != "flex_attention":
         parser.error("--packed-attention flex requires --attn-implementation flex_attention")
     for option in ("expected_lora_modules", "expected_trainable_parameters"):
@@ -344,6 +404,33 @@ def canonical_training_metadata(
     return canonical_lengths, usable
 
 
+def balance_rank_rows(
+    batch: list[int], lengths: list[int], world: int, per_device: int, step: int
+) -> list[int]:
+    """Pack each complete microbatch into equal-size ranks with similar length totals."""
+    capacity = world * per_device
+    if world == 1 or len(batch) < capacity:
+        return batch
+    end = len(batch) - len(batch) % capacity
+    balanced = []
+    for start in range(0, end, capacity):
+        shards: list[list[int]] = [[] for _ in range(world)]
+        totals = [0] * world
+        positions = range(start, start + capacity)
+        for index in sorted(positions, key=lambda i: -lengths[batch[i]]):
+            rank = min(
+                (r for r in range(world) if len(shards[r]) < per_device),
+                key=lambda r: (totals[r], len(shards[r]), (r - step) % world),
+            )
+            shards[rank].append(index)
+            totals[rank] += lengths[batch[index]]
+        # Preserve relative row order within each rank and leave the incomplete
+        # microbatch alone so the existing padding and masks still apply.
+        balanced.extend(batch[i] for shard in shards for i in sorted(shard))
+    balanced.extend(batch[end:])
+    return balanced
+
+
 class LoRALinear(nn.Module):
     """A frozen linear projection with a trainable low-rank update."""
 
@@ -356,13 +443,42 @@ class LoRALinear(nn.Module):
         self.dropout = nn.Dropout(dropout) if dropout else nn.Identity()
         self.lora_A = nn.Parameter(torch.empty(rank, base.in_features, dtype=torch.float32))
         self.lora_B = nn.Parameter(torch.zeros(base.out_features, rank, dtype=torch.float32))
+        self._compute_weights: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._shared_input = None
         nn.init.kaiming_uniform_(self.lora_A, a=math.sqrt(5))
         for parameter in self.base.parameters():
             parameter.requires_grad = False
 
     def forward(self, inputs: torch.Tensor) -> torch.Tensor:
-        residual = F.linear(F.linear(self.dropout(inputs), self.lora_A), self.lora_B)
+        a, b = self._compute_weights or (self.lora_A, self.lora_B)
+        low = (
+            self._shared_input(inputs, a)
+            if self._shared_input is not None and self._compute_weights is not None
+            else None
+        )
+        if low is None:
+            low = F.linear(self.dropout(inputs), a)
+        residual = F.linear(low, b)
         return self.base(inputs) + residual * self.scaling
+
+
+@contextmanager
+def lora_compute_weights(layers: tuple[LoRALinear, ...], shared_inputs=()):
+    """Reuse compute-dtype views of the FP32 adapters within one step or no-grad eval."""
+    try:
+        for layer in layers:
+            dtype = layer.base.weight.dtype
+            # The dtype cast saves no tensors for backward, so each serial read
+            # can reuse it and accumulate its gradient into the FP32 adapter.
+            layer._compute_weights = (layer.lora_A.to(dtype), layer.lora_B.to(dtype))
+        for owner in shared_inputs:
+            owner.active = True
+        yield
+    finally:
+        for owner in shared_inputs:
+            owner.reset_step()
+        for layer in layers:
+            layer._compute_weights = None
 
 
 def backbone_name(model: nn.Module) -> str:
@@ -563,22 +679,46 @@ def set_gradient_sync(scorer, synchronize):
         scorer.set_is_last_backward(synchronize)
 
 
-def native_backward(examples, valid, scorer, device, world, valid_count, kl_weight, synchronize):
+def native_backward(
+    examples,
+    valid,
+    scorer,
+    device,
+    world,
+    valid_count,
+    kl_weight,
+    synchronize,
+    *,
+    reads_per_backward=1,
+    retain_between_reads=False,
+):
     losses = torch.zeros(len(examples), device=device)
-    for index, read, real, last in aligned_reads(examples, device, world):
-        set_gradient_sync(scorer, synchronize and last)
-        logits = read_logits(read, scorer, device)
-        contribution = torch.stack(
-            [
-                row_loss(q, values, kl_weight)
-                for q, values in zip(read["questions"], logits, strict=True)
-            ]
-        ).sum() / len(examples[index]["questions"])
-        if real and valid[index]:
-            losses[index] += contribution.detach()
-        else:
-            contribution = contribution * 0
-        (contribution * (world / valid_count)).backward()
+    replicated = isinstance(scorer, DistributedDataParallel)
+    reads = aligned_reads(examples, device, world)
+    while group := list(islice(reads, reads_per_backward)):
+        sync = synchronize and group[-1][3]
+        if not replicated:
+            set_gradient_sync(scorer, sync)
+            if retain_between_reads:
+                scorer.set_reshard_after_backward(sync)
+        # DDP no_sync must enclose the forward as well as the backward.
+        with scorer.no_sync() if replicated and not sync else nullcontext():
+            contributions = []
+            for index, read, real, _ in group:
+                logits = read_logits(read, scorer, device)
+                contribution = torch.stack(
+                    [
+                        row_loss(q, values, kl_weight)
+                        for q, values in zip(read["questions"], logits, strict=True)
+                    ]
+                ).sum() / len(examples[index]["questions"])
+                if real and valid[index]:
+                    losses[index] += contribution.detach()
+                else:
+                    contribution = contribution * 0
+                contributions.append(contribution)
+            loss = contributions[0] if len(group) == 1 else torch.stack(contributions).sum()
+            (loss * (world / valid_count)).backward()
     return losses
 
 
@@ -668,6 +808,10 @@ def resume_signature(
         settings["packed_read"] = True
     if getattr(args, "packed_attention", "dense") != "dense":
         settings["packed_attention"] = args.packed_attention
+    if args.fsdp_read_schedule == "grouped":
+        # Preserve the effective settings used by existing DCP checkpoints.
+        settings["fsdp_retain_between_reads"] = True
+        settings["native_reads_per_backward"] = GROUPED_FSDP_READS
     return {
         "settings": settings,
         "world_size": world,
@@ -866,7 +1010,16 @@ def export_checkpoint(
     packed_attention: str,
 ) -> None:
     """Gather full weights, verify a staged checkpoint, and publish HF shards."""
-    if method == "full":
+    replicated = isinstance(scorer, DistributedDataParallel)
+    if replicated:
+        scorer = scorer.module
+        state = (
+            {name: value.detach().cpu().contiguous() for name, value in scorer.state_dict().items()}
+            if rank == 0
+            else {}
+        )
+        state_dict_implementation = "replicated-ddp-rank-zero"
+    elif method == "full":
         state = gather_full_export_state(scorer, rank)
         state_dict_implementation = "layer-first-fsdp2"
     else:
@@ -966,7 +1119,7 @@ def export_checkpoint(
                     "trainer": "scripts/decision_model/finetune_fsdp2.py",
                     "code_commit": os.environ.get("CODE_COMMIT", "unknown"),
                     **interface,
-                    "fsdp2": True,
+                    "fsdp2": not replicated,
                     "state_dict_implementation": state_dict_implementation,
                     "tensor_count": len(state),
                     "model_bytes": manifest["bytes"],
@@ -1134,11 +1287,27 @@ def _run(argv: list[str] | None = None) -> None:
             f"{args.expected_trainable_parameters}, found {trainable_parameter_count}"
         )
 
-    scorer = shard_scorer(scorer, cpu_offload=args.cpu_offload, device=device)
-    fsdp2 = fsdp2_inventory(scorer)
+    replicated = args.lora_backend == "ddp"
+    shared_inputs = ()
+    if replicated:
+        if args.native_decision and args.dropout == 0:
+            shared_inputs = install_shared_input_lora(model, LoRALinear)
+        scorer = DistributedDataParallel(
+            scorer.to(device),
+            device_ids=[device.index],
+            bucket_cap_mb=512,  # Avoid many small collectives for adapter-only gradients.
+            gradient_as_bucket_view=True,
+            broadcast_buffers=False,
+        )
+        lora_layers = tuple(layer for layer in scorer.modules() if isinstance(layer, LoRALinear))
+        fsdp2 = {"fsdp2_units": 0, "sharded_parameter_tensors": 0}
+    else:
+        scorer = shard_scorer(scorer, cpu_offload=args.cpu_offload, device=device)
+        lora_layers = ()
+        fsdp2 = fsdp2_inventory(scorer)
     parameters = [parameter for parameter in scorer.parameters() if parameter.requires_grad]
     if not parameters:
-        raise RuntimeError("No trainable parameters remain after sharding")
+        raise RuntimeError("No trainable parameters remain")
     optimizer = torch.optim.AdamW(
         parameters,
         lr=args.lr,
@@ -1176,7 +1345,7 @@ def _run(argv: list[str] | None = None) -> None:
         stats = torch.zeros(3, device=device, dtype=torch.float64)
         shard = validation[rank::world]
         forwards = math.ceil(len(validation) / world)
-        with torch.no_grad():
+        with torch.no_grad(), lora_compute_weights(lora_layers):
             for index in range(forwards):
                 example = shard[index] if index < len(shard) else validation[0]
                 per_question = option_logits(example)
@@ -1253,8 +1422,9 @@ def _run(argv: list[str] | None = None) -> None:
         "eval_rows": len(validation),
         "modified_modules_or_parameters": len(modified),
         "trainable_parameters": trainable_parameter_count,
-        "implementation": "fsdp2",
-        "fsdp2_implementation": scorer._fsdp2_implementation,
+        "implementation": "ddp" if replicated else "fsdp2",
+        "lora_shared_input_candidates": len(shared_inputs),
+        "fsdp2_implementation": None if replicated else scorer._fsdp2_implementation,
         "code_commit": os.environ.get("CODE_COMMIT", "unknown"),
         "container_image": os.environ.get("CONTAINER_IMAGE", "unknown"),
         "resume_signature": signature,
@@ -1307,7 +1477,11 @@ def _run(argv: list[str] | None = None) -> None:
         return order
 
     order = epoch_order(epoch)
-    audited_name, audited_tensor, audited_before = audit_parameter(scorer, args.method)
+    audited_name, audited_tensor, audited_before = audit_parameter(
+        scorer.module if replicated else scorer, args.method
+    )
+    grouped = args.fsdp_read_schedule == "grouped"
+    reads_per_backward = GROUPED_FSDP_READS if grouped else 1
 
     while step < stop_step:
         started = time.monotonic()
@@ -1316,6 +1490,10 @@ def _run(argv: list[str] | None = None) -> None:
             cursor = 0
             order = epoch_order(epoch)
         batch = order[cursor : cursor + args.batch]
+        if args.lora_balance_by_length:
+            batch = balance_rank_rows(
+                batch, canonical_lengths, world, args.per_device_batch_size, step
+            )
         cursor += len(batch)
         valid_count = len(batch)
         microbatch_capacity = world * args.per_device_batch_size
@@ -1328,64 +1506,74 @@ def _run(argv: list[str] | None = None) -> None:
         padded = batch + [batch[-1]] * (padded_count - valid_count)
 
         optimizer.zero_grad(set_to_none=True)
+        if grouped:
+            scorer.set_reshard_after_forward(False)
         losses = []
         valid_flags = []
-        for microstep in range(microsteps):
-            local_start = microstep * microbatch_capacity + rank * args.per_device_batch_size
-            local_slots = range(
-                local_start,
-                local_start + args.per_device_batch_size,
-            )
-            local_indices = [padded[slot] for slot in local_slots]
-            local_valid = [slot < valid_count for slot in local_slots]
-            examples = []
-            for row_index in local_indices:
-                example = prepare(
-                    rows[row_index],
-                    option_shuffle_seed(row_index, args.seed, epoch, args.canonical_fraction),
-                ) or prepare(rows[row_index])
-                examples.append(example)
+        with lora_compute_weights(lora_layers, shared_inputs):
+            for microstep in range(microsteps):
+                local_start = microstep * microbatch_capacity + rank * args.per_device_batch_size
+                local_slots = range(
+                    local_start,
+                    local_start + args.per_device_batch_size,
+                )
+                local_indices = [padded[slot] for slot in local_slots]
+                local_valid = [slot < valid_count for slot in local_slots]
+                examples = []
+                for row_index in local_indices:
+                    example = prepare(
+                        rows[row_index],
+                        option_shuffle_seed(row_index, args.seed, epoch, args.canonical_fraction),
+                    ) or prepare(rows[row_index])
+                    examples.append(example)
 
-            synchronize = microstep == microsteps - 1
-            if args.native_decision:
-                losses.extend(
-                    native_backward(
-                        examples,
-                        local_valid,
-                        scorer,
-                        device,
-                        world,
-                        valid_count,
-                        args.kl_weight,
-                        synchronize,
+                synchronize = microstep == microsteps - 1
+                if args.native_decision:
+                    losses.extend(
+                        native_backward(
+                            examples,
+                            local_valid,
+                            scorer,
+                            device,
+                            world,
+                            valid_count,
+                            args.kl_weight,
+                            synchronize,
+                            reads_per_backward=reads_per_backward,
+                            retain_between_reads=grouped,
+                        )
                     )
-                )
-                valid_flags.extend(local_valid)
-                continue
-            set_gradient_sync(scorer, synchronize)
-            logits = question_logits(examples)
-            micro_losses = [
-                example_loss(example, example_logits, args.kl_weight)
-                for example, example_logits in zip(
-                    examples,
-                    logits,
-                    strict=True,
-                )
-            ]
-            scaled_loss = torch.stack(
-                [
-                    loss if valid else loss * 0
-                    for loss, valid in zip(
-                        micro_losses,
-                        local_valid,
+                    valid_flags.extend(local_valid)
+                    continue
+                set_gradient_sync(scorer, synchronize)
+                logits = question_logits(examples)
+                micro_losses = [
+                    example_loss(example, example_logits, args.kl_weight)
+                    for example, example_logits in zip(
+                        examples,
+                        logits,
                         strict=True,
                     )
                 ]
-            ).sum() * (world / valid_count)
-            scaled_loss.backward()
-            losses.extend(loss.detach() for loss in micro_losses)
-            valid_flags.extend(local_valid)
+                scaled_loss = torch.stack(
+                    [
+                        loss if valid else loss * 0
+                        for loss, valid in zip(
+                            micro_losses,
+                            local_valid,
+                            strict=True,
+                        )
+                    ]
+                ).sum() * (world / valid_count)
+                scaled_loss.backward()
+                losses.extend(loss.detach() for loss in micro_losses)
+                valid_flags.extend(local_valid)
 
+        if grouped:
+            # Last backward must restore shards for the optimizer and export;
+            # ordinary forward resharding applies again during validation.
+            scorer.set_reshard_after_forward(True)
+            fsdp2_inventory(scorer)
         grad_norm = torch.nn.utils.clip_grad_norm_(
             parameters, args.max_grad_norm, error_if_nonfinite=True
         )

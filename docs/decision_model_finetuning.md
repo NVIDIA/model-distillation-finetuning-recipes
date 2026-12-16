@@ -1,11 +1,10 @@
-# Decision model fine-tuning with PyTorch FSDP2
+# Decision model fine-tuning with PyTorch
 
-This recipe fine-tunes a user-supplied decision model with an explicit PyTorch loop,
-using financial-news event classification as an example. Both LoRA and full
-fine-tuning minimize cross-entropy over each question's options. You supply the
-checkpoint, tokenizer, and model code.
+This recipe shows how to fine-tune a decision model in PyTorch using financial
+news classification as an example. Both LoRA and full fine-tuning minimize
+cross-entropy over each question's options.
 
-Run the commands below from the repository root.
+Run the commands below from the repository root in the same Bash session.
 
 ## Prerequisites
 
@@ -15,12 +14,31 @@ Use the shared [environment setup](../README.md#requirements) and
 Use NVIDIA GPUs and a reviewed, immutable checkpoint snapshot. Model loading uses
 `trust_remote_code=True`. Choose the interface your checkpoint implements.
 
+### Nemotron 3.5 Decision
+
+Use Transformers 5.24 or later with
+[Nemotron 3.5 Decision 8B BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16).
+With `--native-decision`, the checkpoint supplies the prompt. Skip the template
+and leave `PROMPT_MODULE` unset.
+
+```bash
+export CHECKPOINT=nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16
+export MODEL_REVISION=23d5cfcfa6df559b92b1d4be81c7d980055f829e
+```
+
+Set the [data paths](#paths-and-run-metadata), then [prepare the data](#1-convert-chat-data).
+The [native BF16 commands](#native-bf16-example-on-four-gb200s) pass
+`--model-revision "$MODEL_REVISION"` to the trainer.
+
 ### Transformers decision interface
 
-Use `--native-decision` in place of `--prompt-module "$PROMPT_MODULE"` in the
-fine-tuning, validation, and evaluation commands below, for checkpoints that load
-with `AutoModelForDecision` (Transformers 5.24 or later; tested with 5.24.1). The
-Transformers decision API is experimental and may change between releases.
+Use `--native-decision` for checkpoints that load with `AutoModelForDecision`
+(Transformers 5.24 or later). Pass it to the trainer, checkpoint validator, and
+evaluator in place of any `--prompt-module` argument. The Transformers decision
+API is experimental and may change between releases.
+
+For other native checkpoints, set `CHECKPOINT` to a local snapshot directory
+or Hub model ID. For Hub models, set `MODEL_REVISION` to the commit SHA.
 
 The recipe passes each row's `input` to the checkpoint's decision config and
 calls the model's forward as `DecisionMixin.decide` does, with gradients:
@@ -69,10 +87,10 @@ reload only if the model's `from_pretrained` loads that subclass (remote-code
 decision models typically do); Transformers' default loader keeps only the base
 `DecisionConfig` fields. Each native forward processes one prepared read. A
 per-device batch can include several rows, and `--max-tokens` applies to each read.
-Every FSDP rank runs the same number of forward and backward passes per microbatch,
-even when rows prepare
-different numbers of reads. `--packed-read` (section 6) is the prompt-module
-packer; with `--native-decision`, choose the layout through `--decision-config`.
+Every rank runs the same number of forward and backward passes per
+microbatch, even when rows prepare different numbers of reads. `--packed-read`
+(section 6) is the prompt-module packer; with `--native-decision`, choose the
+layout through `--decision-config`.
 `--native-decision --packed-read` still works as a deprecated alias for
 `--decision-config decision_attention_layout=state_sees_no_questions`. Backbones
 expose `model.layers` and `model.norm` (or `encoder.layers` and `encoder.norm`).
@@ -94,25 +112,27 @@ include it as `decision_prompt.py` for validation and evaluation.
 Keep prompt-specific defaults and configuration handling in your supplied
 module, and record any overrides with the run.
 
-Copy the [template](../templates/decision_prompt.py) to a writable directory:
+For the prompt-module interface, set the checkpoint path and copy the
+[template](../templates/decision_prompt.py) to a writable directory.
 
 ```bash
-cp -n templates/decision_prompt.py /path/to/your/decision_prompt.py
+export CHECKPOINT=/models/decision-model
+export PROMPT_MODULE=/path/to/your/decision_prompt.py
+cp -n templates/decision_prompt.py "$PROMPT_MODULE"
 ```
 
 Set `OPTION_CODES` and implement `_prompt_token_ids` to match your decision
 model's serving format and tokenization. The template provides `candidate_codes`
 and `prepare_questions`, including option ordering; the script appends the mask
 token. See the [synthetic example](../examples/decision_model/prompt_module.py)
-for a completed implementation. Set `PROMPT_MODULE` below to your adapted file.
+for a completed implementation.
 
-Replace `CHECKPOINT` and `PROMPT_MODULE` below with paths to your own decision
-model checkpoint and prompt module. Set writable artifact directories outside
-the source checkout. Output directories for fine-tuning and inference must be new:
+### Paths and run metadata
+
+For either interface, use new, writable output directories outside the source
+checkout.
 
 ```bash
-export CHECKPOINT=/models/decision-model
-export PROMPT_MODULE="$CHECKPOINT/decision_prompt.py"
 export CHAT_JSONL="$PWD/examples/decision_model/chat.jsonl"
 export TAXONOMY="$PWD/examples/decision_model/taxonomy.json"
 export DATA_ROOT=/outputs/decision/data
@@ -122,11 +142,11 @@ export TEST_JSONL="$DATA_ROOT/test.jsonl"
 export RUN_ROOT=/outputs/decision/runs
 export RESULTS_ROOT=/outputs/decision/results
 export CODE_COMMIT="$(git rev-parse HEAD)"
-export CONTAINER_IMAGE="<image-name>@sha256:<digest>"
 ```
 
-Set `CONTAINER_IMAGE` to the actual runtime image digest and save the working-tree
-status (`git status --short`) with the run record.
+If using a container, export `CONTAINER_IMAGE` with its actual
+`name@sha256:<digest>`. Save the working-tree status (`git status --short`),
+installed runtime versions, and GPU type and count with the run record.
 
 Use a fixed version of the model and tokenizer. For Hugging Face models,
 specify the version with `--model-revision <commit>`. Save your fine-tuning command
@@ -150,7 +170,7 @@ for details.
 - `scripts/shared/fsdp2_common.py`: shared FSDP2, scheduling, and checkpoint helpers.
 - `scripts/decision_model/checkpoint_manifest.py`: checkpoint inventory and checksums.
 - `scripts/decision_model/validate_checkpoint.py`: manifest verification, CUDA reload,
-  and comparison of the encoder and shared readout paths.
+  and score checks for both model interfaces.
 - `scripts/decision_model/evaluate.py`: multi-GPU checkpoint inference.
 - `scripts/decision_model/score.py`: classification metrics.
 
@@ -222,8 +242,8 @@ Split metadata records counts, checksums, and the stratification result.
 
 ## 2. Fine-tune
 
-The examples start with four GPUs, per-device batch 1, and global batch 4.
-Increase the batch sizes to fit your model, dataset, and GPUs.
+The examples start with one row on each of four GPUs for a global batch of four.
+Tune the batch size for your model, data, and GPU memory.
 
 `--epochs 1` runs one pass over the train data. The script calculates the
 optimizer-step count from the usable dataset size and global batch. Change
@@ -266,30 +286,112 @@ torchrun --standalone --nproc-per-node=4 --module scripts.decision_model.finetun
   --no-save-best
 ```
 
-Other optimizer, schedule, loss, and module-target settings use the
-[script's defaults](../scripts/decision_model/finetune_fsdp2.py). To list all options:
-
-```bash
-python -m scripts.decision_model.finetune_fsdp2 --help
-```
-
 LoRA fine-tunes projection adapters. Full fine-tuning updates the backbone layers
 and final norm while keeping embeddings and the output head frozen.
 
 `--batch` is the global batch and must be divisible by the per-device batch
 multiplied by the GPU count. The script uses gradient accumulation when
-needed. Keep batch sizes equal across methods when comparing throughput.
+needed. For a matched method comparison, use the same batch, data, and GPUs.
 
 The commands export `last/` for evaluation in step 5. To select a checkpoint
 during fine-tuning, add `--eval "$VALIDATION_JSONL" --eval-every <steps>` and omit
 `--no-save-best`.
 
+### Native BF16 example on four GB200s
+
+Use your BF16 decision checkpoint with its default decision config. For a Hub
+checkpoint, set `MODEL_REVISION` to the reviewed commit SHA.
+
+With the bundled 12 training rows, a global batch of 4 gives three optimizer
+steps per epoch when all rows fit the token limit. The larger four-GPU run
+used `--batch 768 --per-device-batch-size 192`. Check the learning rate on
+validation data when changing the checkpoint or batch size.
+
+- **LoRA uses DDP.** LoRA updates fewer parameters, but the adapters add many
+  small matrix multiplies to the forward and backward passes. DDP doesn't remove
+  that compute. When the frozen backbone fits on each GPU, keeping a local
+  copy avoids gathering backbone weights, and only the adapter gradients are
+  synchronized once per optimizer step.
+- **Full fine-tuning uses grouped FSDP2.** Sharding saves memory when training
+  the backbone, and the grouped schedule reuses gathered weights across reads.
+
+The commands select both fast paths explicitly. Without those flags, LoRA
+uses FSDP2 and full fine-tuning uses the lower-memory legacy FSDP2 schedule.
+
+```bash
+BF16_ARGS=(
+  --native-decision
+  --checkpoint "$CHECKPOINT"
+  --train "$TRAIN_JSONL"
+  --attn-implementation sdpa --max-tokens 8192
+  --batch 4 --per-device-batch-size 1
+  --epochs 1 --warmup 0.05 --seed 101 --no-save-best
+)
+if [[ ! -d "$CHECKPOINT" ]]; then
+  BF16_ARGS+=(--model-revision "${MODEL_REVISION:?Set MODEL_REVISION to the Hub commit SHA}")
+fi
+
+torchrun --standalone --nproc-per-node=4 --module scripts.decision_model.finetune_fsdp2 \
+  "${BF16_ARGS[@]}" --method full --fsdp-read-schedule grouped --lr 5e-6 \
+  --output "$RUN_ROOT/full-bf16"
+
+torchrun --standalone --nproc-per-node=4 --module scripts.decision_model.finetune_fsdp2 \
+  "${BF16_ARGS[@]}" --method lora --lora-backend ddp --lr 3e-4 \
+  --rank 32 --alpha 64 --dropout 0 --output "$RUN_ROOT/lora-bf16"
+```
+
+Both commands export `${METHOD}-bf16/last` under `$RUN_ROOT`. Follow
+[export validation](#4-export-and-validate) and [validation scoring](#5-evaluate-and-score)
+before choosing a run.
+
+### Advanced training controls
+
+- **Full fine-tuning memory:** `--fsdp-read-schedule grouped` keeps gathered
+  weights across native reads, runs up to four separate forwards per backward,
+  and disables activation checkpointing. It requires FSDP2 runtime reshard
+  controls and cannot be combined with CPU offload. This does not change the
+  optimizer batch or the model's readout. Measure memory on representative long
+  inputs after the optimizer initializes. Use the generic `legacy` default
+  (or `--fsdp-read-schedule legacy`) for lower memory and older checkpoints
+  saved with that schedule. Resume with the same schedule as the original run.
+- **LoRA memory and resume:** FSDP2 is the generic LoRA default. Native LoRA
+  can use `--lora-backend ddp` if the frozen replica, adapters, optimizer state,
+  and activations fit on every GPU and all targeted projections participate in
+  each read. DDP uses FP32 adapter weights, synchronizes adapter gradients on
+  the last backward of each optimizer step, and disables activation
+  checkpointing. Use FSDP2 when you need sharding, `--cpu-offload`, or
+  distributed save/resume. Both backends export merged Hugging Face weights.
+- **DDP adapter fusion:** During native BF16 DDP training with zero LoRA
+  dropout, sibling adapters that receive the same input can share their first
+  matrix multiply. The recipe detects this at runtime, without relying on
+  projection names. It uses the separate multiplies when reuse is unsafe.
+  Adapter targets, inference, and the export format are unchanged. The fused
+  gradient accumulation can produce small floating-point differences.
+- **DDP rank balance:** Native DDP LoRA balances complete microbatches by
+  canonical read length when LoRA dropout is zero and `--length-ordered` is
+  off. It keeps batch membership and option-shuffle seeds unchanged, but a
+  different accumulation order can change floating-point results. Use
+  `--no-lora-balance-by-length` to restore contiguous assignment.
+- **Other controls:** The CLI help lists optimizer and loss settings, LoRA
+  targets, attention and packing overrides, export choices, and diagnostics.
+  `--train-limit`, `--eval-limit`, and `--length-ordered` are for probes, not
+  production validation. `--expected-lora-modules` and
+  `--expected-trainable-parameters` are optional architecture checks for a
+  pinned model. `--no-grad-checkpointing` is also available when using the
+  legacy FSDP2 schedule.
+
+```bash
+python -m scripts.decision_model.finetune_fsdp2 --help
+```
+
 ## 3. Resume fine-tuning
 
-To split a run across jobs, save a distributed checkpoint and resume it in a
-new output directory. Keep the same model, data, GPU count, fine-tuning settings,
-and full epoch count (or `--max-steps` budget). Carry over any overrides from
-section 2.
+FSDP2 supports distributed save/resume; DDP LoRA does not. Save a distributed
+checkpoint and resume in a new output directory with the same model, data,
+GPU count, training settings, and total epoch or step budget. The commands
+below use a prompt module. For native full fine-tuning, reuse the original
+training command, changing only the output and adding the save or resume
+arguments shown below.
 
 Choose `lora` or `full`. Set `STOP_STEP` to the absolute optimizer-step number
 at which to pause, below the run's total steps:
@@ -337,18 +439,31 @@ torchrun --standalone --nproc-per-node=4 --module scripts.decision_model.finetun
 Fine-tuning automatically exports a complete Hugging Face checkpoint in `last/`.
 LoRA adapters are merged into the base weights.
 
-Select the method and exported checkpoint:
+Select `METHOD=lora` or `METHOD=full`, then use the block that matches how
+you trained the model.
+
+For the prompt-module examples:
 
 ```bash
 export METHOD=lora  # or full
 export FINETUNED_CHECKPOINT="$RUN_ROOT/$METHOD/last"
+READOUT_ARGS=()
+```
+
+For the native BF16 example:
+
+```bash
+export METHOD=lora  # or full
+export FINETUNED_CHECKPOINT="$RUN_ROOT/${METHOD}-bf16/last"
+READOUT_ARGS=(--native-decision)
 ```
 
 For a resumed run, set `FINETUNED_CHECKPOINT` to
 `$RUN_ROOT/${METHOD}-part-2/last`.
 
 If you enabled validation-based checkpoint selection, use the corresponding
-`best/` directory instead.
+`best/` directory instead. For other native exports, use their actual path
+and keep `READOUT_ARGS=(--native-decision)`.
 
 Validate the checkpoint on one GPU:
 
@@ -356,41 +471,46 @@ Validate the checkpoint on one GPU:
 CUDA_VISIBLE_DEVICES=0 python -m scripts.decision_model.validate_checkpoint \
   --checkpoint "$FINETUNED_CHECKPOINT" \
   --data "$VALIDATION_JSONL" \
-  --method "$METHOD"
+  --method "$METHOD" "${READOUT_ARGS[@]}"
 ```
 
-The validator checks exported files, reloads the model, and compares the
-encoder and shared scorer outputs on one validation example. It also reads that
-example right-padded in a batch. Padded reads use a masked attention kernel, so
-in bf16 they can differ from the unpadded read by about one rounding step; the
-check allows `--padded-atol` (default 0.5) and catches masking errors, which
-move the logits much further.
+The validator checks the exported files and reloads the model on one GPU. On
+the first validation example, it checks native scores against `model.decide()`
+or, for a prompt module, compares the encoder and shared scorer and checks a
+right-padded read. The prompt-module padded check allows `--padded-atol`
+(default 0.5) for BF16 kernel rounding.
 
 Exports copy the base checkpoint's configuration. If it carries serving-mode
 keys that fine-tuning did not train for (for example a shared-context read
 flag), omit them with `--drop-config-key <key>` during fine-tuning so the export
 is served the way it was trained.
 
-## 5. Evaluate the test split
+## 5. Evaluate and score
 
-Finalize checkpoint choices using validation first. Evaluate both methods on
-the same held-out test data and taxonomy, using a new directory for each run:
+For each candidate, use the checkpoint and `READOUT_ARGS` from step 4. Score the
+same validation data and taxonomy for both methods. Use a new directory per run;
+add a run name to `EVAL_DIR` when comparing multiple candidates for one method.
 
 ```bash
-export EVAL_DIR="$RESULTS_ROOT/${METHOD}-test"
+export EVAL_JSONL="$VALIDATION_JSONL"
+export EVAL_DIR="$RESULTS_ROOT/${METHOD}-validation"
+```
 
+Run the evaluator:
+
+```bash
 python -m scripts.decision_model.evaluate \
   --checkpoint "$FINETUNED_CHECKPOINT" \
-  --input "$TEST_JSONL" \
+  --input "$EVAL_JSONL" \
   --output-dir "$EVAL_DIR" \
-  --gpus 0,1,2,3
+  --gpus 0,1,2,3 "${READOUT_ARGS[@]}"
 ```
 
 Score the predictions and save JSON and Markdown reports:
 
 ```bash
 python -m scripts.decision_model.score \
-  --references "$TEST_JSONL" \
+  --references "$EVAL_JSONL" \
   --predictions "$EVAL_DIR/predictions.jsonl" \
   --taxonomy "$TAXONOMY" \
   --run-metadata "$EVAL_DIR/run.json" \
@@ -400,8 +520,15 @@ python -m scripts.decision_model.score \
 
 Reports include accuracy, F1, log loss, and calibration metrics. Evaluation
 requires complete coverage; scoring also verifies the supplied run metadata
-against the input and prediction files. Use each script's `--help` for
-additional options.
+against the input and prediction files.
+
+After selecting checkpoints on validation, repeat the evaluation and scoring
+commands with the selected checkpoint for each method and these settings:
+
+```bash
+export EVAL_JSONL="$TEST_JSONL"
+export EVAL_DIR="$RESULTS_ROOT/${METHOD}-test"
+```
 
 ## 6. State-blind packing with a prompt module
 
@@ -458,7 +585,7 @@ outputs. The split metadata records row counts and per-question label counts.
 
 ### Commands
 
-Add `--packed-read` to the commands of sections 2 to 5:
+Add `--packed-read` to the trainer, checkpoint validator, and evaluator:
 
 ```bash
 torchrun --standalone --nproc-per-node=4 --module scripts.decision_model.finetune_fsdp2 \
@@ -484,8 +611,8 @@ CUDA_VISIBLE_DEVICES=0 python -m scripts.decision_model.validate_checkpoint \
 
 python -m scripts.decision_model.evaluate \
   --checkpoint "$RUN_ROOT/lora-packed/last" \
-  --input "$TEST_JSONL" \
-  --output-dir "$RESULTS_ROOT/lora-packed-test" \
+  --input "$VALIDATION_JSONL" \
+  --output-dir "$RESULTS_ROOT/lora-packed-validation" \
   --gpus 0,1,2,3 \
   --packed-read
 ```
@@ -519,7 +646,7 @@ materialize a temporary boolean mask while constructing the BlockMask.
 
 ### Evaluate several questions per state
 
-With `--packed-read`, test rows may also hold several questions about one state.
+With `--packed-read`, evaluation rows may also hold several questions about one state.
 The evaluator reads each row once, in one packed sequence, and writes one
 prediction per question. One-question rows keep the one-answer-per-row record:
 
@@ -532,15 +659,17 @@ Each question gets the same token IDs, positions, and attention as in a
 one-question pack of the same state. When the references hold
 `reference.targets`, the scorer reports accuracy, log loss, and Brier score per
 question, accuracy by question key, and the share of rows with every question
-correct. `--taxonomy` is optional for these references:
+correct. The bundled single-question rows require `--taxonomy`. You can omit
+it for references with per-question targets.
 
 ```bash
 python -m scripts.decision_model.score \
-  --references "$TEST_JSONL" \
-  --predictions "$RESULTS_ROOT/lora-packed-test/predictions.jsonl" \
-  --run-metadata "$RESULTS_ROOT/lora-packed-test/run.json" \
-  --output-json "$RESULTS_ROOT/lora-packed-test/score.json" \
-  --output-markdown "$RESULTS_ROOT/lora-packed-test/score.md"
+  --references "$VALIDATION_JSONL" \
+  --taxonomy "$TAXONOMY" \
+  --predictions "$RESULTS_ROOT/lora-packed-validation/predictions.jsonl" \
+  --run-metadata "$RESULTS_ROOT/lora-packed-validation/run.json" \
+  --output-json "$RESULTS_ROOT/lora-packed-validation/score.json" \
+  --output-markdown "$RESULTS_ROOT/lora-packed-validation/score.md"
 ```
 
 ## CPU checks
@@ -551,12 +680,27 @@ Tests use synthetic fixtures and require no model downloads:
 python -m pytest -m "not gpu and not distributed and not slow and not requires_model"
 ```
 
+## GPU checks
+
 To exercise native full and LoRA fine-tuning, export, reload, and evaluation
-with your own checkpoint, set its local snapshot path. The test uses up to two
-visible NVIDIA GPUs and writes a full export for each method. Optionally set
-`DECISION_CONFIG=NAME=VALUE` to train the LoRA case with one decision-config
-setting; the test checks that the export saved it.
+with your own checkpoint, set its local snapshot path. The basic smoke tests
+use up to two visible NVIDIA GPUs and write a full export for each method.
+Optionally set `DECISION_CONFIG=NAME=VALUE` to check that a LoRA export
+preserves an override.
 
 ```bash
-DECISION_CHECKPOINT=/models/decision-model python -m pytest -q tests/decision_model/test_native_checkpoint_gpu.py
+DECISION_CHECKPOINT=/models/decision-model \
+  python -m pytest -q tests/decision_model/test_native_checkpoint_gpu.py -k finetune_and_reload
+```
+
+The distributed cases use two GPUs by default (`DECISION_GPU_WORLD_SIZE=4` for
+four). They check grouped full tuning and DDP LoRA with uneven reads, gradient
+accumulation, and a padded tail. Use a model configuration that prepares the
+two test questions as separate reads. See the [test file](../tests/decision_model/test_native_checkpoint_gpu.py)
+for the grouped and pre-change resume checks and their disk-space requirements.
+
+```bash
+DECISION_CHECKPOINT=/models/decision-model DECISION_GPU_WORLD_SIZE=4 \
+  python -m pytest -q tests/decision_model/test_native_checkpoint_gpu.py \
+  -k "grouped_full or ddp_lora"
 ```
