@@ -1,9 +1,8 @@
 # Decision model fine-tuning with PyTorch
 
-This recipe fine-tunes a user-supplied decision model with an explicit PyTorch loop,
-using financial-news event classification as an example. Both LoRA and full
-fine-tuning minimize cross-entropy over each question's options. You supply the
-checkpoint, tokenizer, and model code.
+This recipe shows how to fine-tune a decision model in PyTorch using financial
+news classification as an example. Both LoRA and full fine-tuning minimize
+cross-entropy over each question's options.
 
 Run the commands below from the repository root in the same Bash session.
 
@@ -15,12 +14,31 @@ Use the shared [environment setup](../README.md#requirements) and
 Use NVIDIA GPUs and a reviewed, immutable checkpoint snapshot. Model loading uses
 `trust_remote_code=True`. Choose the interface your checkpoint implements.
 
+### Nemotron 3.5 Decision
+
+Use Transformers 5.24 or later with
+[Nemotron 3.5 Decision 8B BF16](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16).
+With `--native-decision`, the checkpoint supplies the prompt. Skip the template
+and leave `PROMPT_MODULE` unset.
+
+```bash
+export CHECKPOINT=nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16
+export MODEL_REVISION=23d5cfcfa6df559b92b1d4be81c7d980055f829e
+```
+
+Set the [data paths](#paths-and-run-metadata), then [prepare the data](#1-convert-chat-data).
+The [native BF16 commands](#native-bf16-example-on-four-gb200s) pass
+`--model-revision "$MODEL_REVISION"` to the trainer.
+
 ### Transformers decision interface
 
 Use `--native-decision` for checkpoints that load with `AutoModelForDecision`
 (Transformers 5.24 or later). Pass it to the trainer, checkpoint validator, and
 evaluator in place of any `--prompt-module` argument. The Transformers decision
 API is experimental and may change between releases.
+
+For other native checkpoints, set `CHECKPOINT` to a local snapshot directory
+or Hub model ID. For Hub models, set `MODEL_REVISION` to the commit SHA.
 
 The recipe passes each row's `input` to the checkpoint's decision config and
 calls the model's forward as `DecisionMixin.decide` does, with gradients:
@@ -94,27 +112,27 @@ include it as `decision_prompt.py` for validation and evaluation.
 Keep prompt-specific defaults and configuration handling in your supplied
 module, and record any overrides with the run.
 
-Copy the [template](../templates/decision_prompt.py) to a writable directory:
+For the prompt-module interface, set the checkpoint path and copy the
+[template](../templates/decision_prompt.py) to a writable directory.
 
 ```bash
-cp -n templates/decision_prompt.py /path/to/your/decision_prompt.py
+export CHECKPOINT=/models/decision-model
+export PROMPT_MODULE=/path/to/your/decision_prompt.py
+cp -n templates/decision_prompt.py "$PROMPT_MODULE"
 ```
 
 Set `OPTION_CODES` and implement `_prompt_token_ids` to match your decision
 model's serving format and tokenization. The template provides `candidate_codes`
 and `prepare_questions`, including option ordering; the script appends the mask
 token. See the [synthetic example](../examples/decision_model/prompt_module.py)
-for a completed implementation. Set `PROMPT_MODULE` below to your adapted file.
+for a completed implementation.
 
 ### Paths and run metadata
 
-Set `CHECKPOINT` to your local snapshot directory or Hub model ID. For the
-prompt-module interface, also set `PROMPT_MODULE`. Use new, writable output
-directories outside the source checkout.
+For either interface, use new, writable output directories outside the source
+checkout.
 
 ```bash
-export CHECKPOINT=/models/decision-model
-export PROMPT_MODULE="$CHECKPOINT/decision_prompt.py"
 export CHAT_JSONL="$PWD/examples/decision_model/chat.jsonl"
 export TAXONOMY="$PWD/examples/decision_model/taxonomy.json"
 export DATA_ROOT=/outputs/decision/data
